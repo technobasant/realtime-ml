@@ -12,11 +12,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import re
 import sys
 import time
-from dataclasses import asdict
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 import httpx
@@ -28,6 +31,7 @@ from rtml.config import DATA, MLFLOW_TRACKING_URI, PG_DSN, RESULTS
 from rtml.dataset import day_ts, load
 from rtml.experiments.common import environment
 from rtml.gate import LATENCY_BUDGET_MS
+from rtml.monitor.service import EVERY_S as MONITOR_EVERY_S
 from rtml.serve.live import aliases, parity, run_live_gate, shadow_latency
 from rtml.serve.replay import Level, replay
 from rtml.train import Spec, fit, pit_frames, register
@@ -65,27 +69,188 @@ def firing(name: str) -> bool:
     return any(a["labels"].get("alertname") == name and a["state"] == "firing" for a in alerts)
 
 
-async def watch_alert(name: str, out: dict[str, Any], stop: asyncio.Event) -> None:
+# What stands between "the prediction log has the rows" and "FeatureDrift fires". The monitor's
+# interval is its own default; Prometheus's scrape interval, rule interval and the alert's
+# `for:` are read from the running Prometheus (``prometheus_chain``), and these constants are
+# what the stack ships with (ops/prometheus/prometheus.yml, ops/prometheus/alerts.yml) when
+# it cannot be asked.
+SCRAPE_S = 5.0
+EVAL_S = 5.0
+ALERT_FOR_S = 15.0
+MONITOR_COMPUTE_S = 10.0  # one monitor pass: 3,000 rows read back, PSI and KS per feature (an upper bound)
+WATCH_MARGIN_S = 15.0
+LOG_CATCHUP_CAP_S = 120.0  # longest the demo waits for the prediction log to hold every row
+WATCH_CAP_S = 180.0  # longest the whole wait after the replay returns, catch-up included
+POLL_S = 1.0
+ALERT = "FeatureDrift"
+PSI_QUERY = 'max(rtml_feature_psi{kind="behavioural"})'  # the FeatureDrift expression, without the threshold
+
+
+@dataclass(frozen=True)
+class Chain:
+    """The stages after the prediction log holds the rows; any one may be a full interval late."""
+
+    monitor_every_s: float = MONITOR_EVERY_S
+    monitor_compute_s: float = MONITOR_COMPUTE_S
+    scrape_s: float = SCRAPE_S
+    eval_s: float = EVAL_S
+    alert_for_s: float = ALERT_FOR_S
+    margin_s: float = WATCH_MARGIN_S
+
+    def after_catch_up_s(self) -> float:
+        return (
+            self.monitor_every_s
+            + self.monitor_compute_s
+            + self.scrape_s
+            + self.eval_s
+            + self.alert_for_s
+            + self.margin_s
+        )
+
+
+def watch_deadline_s(catchup_s: float, chain: Chain, cap_s: float = WATCH_CAP_S) -> float:
+    """Seconds after the replay returns at which to stop watching: catch-up, then the chain."""
+    return min(catchup_s + chain.after_catch_up_s(), cap_s)
+
+
+def seconds(duration: str) -> float:
+    """A Prometheus duration such as ``5s`` or ``1m``."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(ms|s|m)", duration.strip())
+    if m is None:
+        raise ValueError(duration)
+    return float(m[1]) * {"ms": 0.001, "s": 1.0, "m": 60.0}[m[2]]
+
+
+def prometheus_chain() -> Chain:
+    """The chain with Prometheus's own scrape interval, rule interval and `for:`, where readable."""
+    chain = Chain()
+    try:
+        groups = httpx.get(f"{PROM}/api/v1/rules", params={"type": "alert"}, timeout=5).json()["data"]["groups"]
+        for g in groups:
+            for rule in g["rules"]:
+                if rule["name"] == ALERT:
+                    chain = replace(chain, alert_for_s=float(rule["duration"]), eval_s=float(g["interval"]))
+        targets = httpx.get(f"{PROM}/api/v1/targets", params={"state": "active"}, timeout=5).json()["data"]
+        scrape = [seconds(t["scrapeInterval"]) for t in targets["activeTargets"] if "scrapeInterval" in t]
+        if scrape:
+            chain = replace(chain, scrape_s=max(scrape))
+    except (httpx.HTTPError, KeyError, ValueError):
+        pass
+    return chain
+
+
+def health() -> dict[str, Any]:
+    out: dict[str, Any] = httpx.get(f"{API}/healthz", timeout=5).json()
+    return out
+
+
+def logged_rows(first_id: int) -> int:
+    """Champion rows the prediction log has written since ``first_id``: what the monitor reads."""
+    with psycopg.connect(PG_DSN) as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM predictions WHERE role = 'champion' AND id > %s", (first_id,)
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def behavioural_psi() -> float | None:
+    """The newest scraped value of the expression the alert is built on."""
+    result = httpx.get(f"{PROM}/api/v1/query", params={"query": PSI_QUERY}, timeout=5).json()["data"]["result"]
+    return float(result[0]["value"][1]) if result else None
+
+
+def poll_alert(name: str, out: dict[str, Any]) -> None:
+    try:
+        if firing(name) and "alert_at" not in out:
+            out["alert_at"] = time.time()
+    except (httpx.HTTPError, KeyError, ValueError):
+        pass
+    try:
+        psi_now = behavioural_psi()
+        if psi_now is not None and psi_now > out.get("peak_psi", float("-inf")):
+            out["peak_psi"] = psi_now
+    except (httpx.HTTPError, KeyError, ValueError):
+        pass
+
+
+async def watch_alert(name: str, out: dict[str, Any], stop: asyncio.Event, fired: asyncio.Event | None = None) -> None:
+    """Poll Prometheus once a second until ``stop``; records when the alert fires and the PSI peak."""
     while not stop.is_set():
-        try:
-            if firing(name) and "alert_at" not in out:
-                out["alert_at"] = time.time()
-        except httpx.HTTPError:
-            pass
-        await asyncio.sleep(1.0)
+        await asyncio.to_thread(poll_alert, name, out)
+        if "alert_at" in out and fired is not None:
+            fired.set()
+        await asyncio.sleep(POLL_S)
 
 
-async def drift_phase(tx: pd.DataFrame, start: pd.Timestamp, offset: int, n: int) -> dict[str, Any]:
+async def wait_until(pred: Callable[[], bool], timeout_s: float, every_s: float | None = None) -> float | None:
+    """Seconds until ``pred`` holds, or ``None`` if it does not within ``timeout_s``."""
+    every_s = POLL_S if every_s is None else every_s
+    t0 = time.monotonic()
+    while True:
+        if await asyncio.to_thread(pred):
+            return time.monotonic() - t0
+        if time.monotonic() - t0 >= timeout_s:
+            return None
+        await asyncio.sleep(every_s)
+
+
+async def drift_phase(
+    tx: pd.DataFrame, start: pd.Timestamp, offset: int, n: int, timings: Chain | None = None
+) -> dict[str, Any]:
+    """Replay into the drifted day and watch for the alert.
+
+    The monitor reads the prediction log and the log is written asynchronously, so a slow host
+    delays the alert by however far the log lags the sender. After the replay returns the demo
+    waits for the log to hold every row, then watches for the rest of the chain.
+    """
+    chain: Chain = timings if timings is not None else await asyncio.to_thread(prometheus_chain)
     info: dict[str, Any] = {}
-    stop = asyncio.Event()
-    watcher = asyncio.create_task(watch_alert("FeatureDrift", info, stop))
+    stop, fired = asyncio.Event(), asyncio.Event()
+    first_id = await asyncio.to_thread(max_id)  # earlier phases have drained: the shadow gate needed their rows
+    dropped_before: int | None
+    try:
+        dropped_before = int((await asyncio.to_thread(health))["log_dropped"])
+    except (httpx.HTTPError, KeyError, ValueError):
+        dropped_before = None
+    watcher = asyncio.create_task(watch_alert(ALERT, info, stop, fired))
     t0 = time.time()
     res, _ = await replay(tx, [Level(100, n)], API, start, offset)
-    await asyncio.sleep(40)  # monitor interval + Prometheus `for:` window
+    returned = time.monotonic()
+    target = res[0]["ok"]
+    rows = 0
+
+    def caught_up_or_fired() -> bool:
+        nonlocal rows
+        rows = logged_rows(first_id)
+        return rows >= target or fired.is_set()  # nothing left to wait for once it has fired
+
+    waited = await wait_until(caught_up_or_fired, LOG_CATCHUP_CAP_S)
+    catchup_s = waited if rows >= target else None
+    deadline_s = watch_deadline_s(waited if waited is not None else LOG_CATCHUP_CAP_S, chain)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(fired.wait(), timeout=max(deadline_s - (time.monotonic() - returned), 0.0))
+    watched_s = time.monotonic() - returned
     stop.set()
     await watcher
+    try:
+        state = await asyncio.to_thread(health)
+        dropped = int(state["log_dropped"]) - dropped_before if dropped_before is not None else None
+        queued = int(state["log_queue"])
+    except (httpx.HTTPError, KeyError, ValueError):
+        dropped, queued = None, None
     info["replay"] = res[0]
     info["replay_started_at"] = t0
+    info["watch"] = {
+        "log_rows_expected": target,
+        "log_rows_written": rows,
+        "log_catchup_s": round(catchup_s, 1) if catchup_s is not None else None,
+        "deadline_s": round(deadline_s, 1),
+        "watched_s": round(watched_s, 1),
+        "chain": asdict(chain),
+        "peak_behavioural_psi": round(info["peak_psi"], 3) if "peak_psi" in info else None,
+        "predlog_dropped": dropped,
+        "predlog_queue_at_end": queued,
+    }
     return info
 
 
@@ -150,6 +315,7 @@ def main() -> None:
         "fired": "alert_at" in info,
         "seconds_after_first_drifted_txn": round(info["alert_at"] - drift_sent_at, 1) if "alert_at" in info else None,
         "replay": info["replay"],
+        "watch": info["watch"],
     }
 
     # 5. gate the equal challenger
