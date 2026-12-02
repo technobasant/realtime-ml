@@ -339,6 +339,9 @@ hour-matched PSI over 0.2 on a behavioural feature for 15 s, over the champion's
 drifted transactions in. It did not fire on day 77. Most of the 49 s is waiting for the
 window to fill: the monitor runs every 10 s, Prometheus evaluates every 5 s and holds the
 rule for 15 s.
+The demo keeps watching after the replay until the prediction log holds every row and the rest
+of that chain has had time to finish, and records the log's lag, the deadline it used and the
+peak PSI in `results/live.json`.
 
 Earlier runs fired early: before the hour matching, the alert went off on day 77 traffic,
 first on hour of day (PSI 5.1) and then on time since the last purchase (PSI 0.71).

@@ -33,6 +33,10 @@ from rtml.store import get_store
 
 log = logging.getLogger("rtml.monitor")
 
+# The compose service runs the defaults; the demo's drift watcher derives its deadline from them.
+WINDOW_ROWS = 3000
+EVERY_S = 10.0
+
 PSI = Gauge("rtml_feature_psi", "PSI against the reference re-weighted to the window's hours", ["feature", "kind"])
 RAW_PSI = Gauge("rtml_feature_psi_unmatched", "PSI against the whole-day reference", ["feature"])
 KS = Gauge("rtml_feature_ks", "KS statistic of a feature against the reference window", ["feature"])
@@ -104,8 +108,8 @@ def run(window: int, every: float, port: int) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--window", type=int, default=3000)
-    p.add_argument("--every", type=float, default=10.0)
+    p.add_argument("--window", type=int, default=WINDOW_ROWS)
+    p.add_argument("--every", type=float, default=EVERY_S)
     p.add_argument("--port", type=int, default=9102)
     a = p.parse_args()
     run(a.window, a.every, a.port)
