@@ -175,6 +175,39 @@ What went wrong while building this, and what changed because of it.
 * Find the remaining client-side stalls; measure parity at real speed.
 * A Grafana board over the Prometheus metrics.
 
+## Use this in your system
+
+### The problem
+
+Most of the ways a model like this fails happen before it is served: a training join that reads the future, a backfill that computes a feature differently from the stream, labels that arrive weeks after the transaction, a monitor that cries wolf every evening.
+
+### What to copy
+
+| File | What it does | What to change for your system |
+|---|---|---|
+| [`src/rtml/features/defs.py`](src/rtml/features/defs.py) | The feature contract: names, windows, semantics, and the one request-time transform both paths share | Entities, feature names and window lengths |
+| [`src/rtml/features/batch.py`](src/rtml/features/batch.py) | The backfill as SQL window functions (`RANGE BETWEEN ... PRECEDING AND CURRENT ROW`) | Table and column names; keep it in your warehouse's dialect |
+| [`src/rtml/features/online.py`](src/rtml/features/online.py) | The stream side: a per-entity event buffer updated one event at a time | Entity keys and buffer lengths |
+| [`tests/test_features.py`](tests/test_features.py) | `test_stream_matches_sql` (every row), `test_parity_check_catches_the_planted_bug` (the check can fail), `test_serving_row_equals_training_matrix` | Point the fixtures at your own event log and your own two implementations |
+| [`src/rtml/dataset.py`](src/rtml/dataset.py) | `pit_join` and `labels_as_of`: the point-in-time join and the labels known on a given day | The label source and the as-of date |
+| [`src/rtml/metrics.py`](src/rtml/metrics.py) | `case_cost` and `best_threshold`: the threshold chosen on a stated cost | `REVIEW_COST` and the cost of a miss |
+| [`src/rtml/gate.py`](src/rtml/gate.py) | Paired comparison with evalproof, a latency benchmark on the serving path, and the promote rule | The cost per decision, the latency budget, the label delay |
+| [`src/rtml/monitor/drift.py`](src/rtml/monitor/drift.py) | PSI against a fixed reference re-weighted to the window's hours, KS, flag-rate z | `TRENDING` and `SEASONAL`: the features that move with the calendar in your data |
+| [`ops/prometheus/alerts.yml`](ops/prometheus/alerts.yml) | `FeatureDrift`, `FlagRateShift`, `ScoringLatencyHigh` and `StreamLagHigh` rules with the reason for each threshold in a comment | Metric names and thresholds |
+| [`docs/adr/0002-two-implementations-of-each-feature.md`](docs/adr/0002-two-implementations-of-each-feature.md), [`0004`](docs/adr/0004-label-maturity.md), [`0005`](docs/adr/0005-promotion-gate.md), [`0007`](docs/adr/0007-drift-monitoring.md) | The decision records behind the files above, with context and consequences | Replace the context with yours; keep the structure |
+
+### Decisions to carry over
+
+* **Join features as of the transaction, not as of today.** The naive join reported validation AUC-PR 0.746 against 0.681 for the point-in-time join, then delivered 0.363 against 0.941 on the future weeks. Measured in [MEASUREMENTS.md, Leakage](MEASUREMENTS.md#leakage).
+* **Write each window feature twice and compare the features, not the scores.** SQL against stream: 68,273 rows, 100.000% identical. The planted defect gave 83.156% identical, in `dev_distinct_cards_1h` only (16.84% of rows), and the future AUC-PR when served stayed 0.938. Measured in [MEASUREMENTS.md, Skew](MEASUREMENTS.md#skew), decision in [ADR 2](docs/adr/0002-two-implementations-of-each-feature.md).
+* **Train on rows old enough for their labels to have arrived.** Training on everything known on the day cost "recall 0.81 and 11.8 points of cost saving lost against the default"; "Waiting 30 days instead of 14 throws away 55% of the rows for no gain." Measured in [MEASUREMENTS.md, Label delay](MEASUREMENTS.md#label-delay), decision in [ADR 4](docs/adr/0004-label-maturity.md).
+* **Promote only on a significant paired improvement.** v2 against v1: a saving of $0.109 (0.085 to 0.137), bootstrap p < 0.001, promoted; v1 retrained with another seed: $0.004 (−0.003 to 0.011), p 0.346, refused. Measured in [MEASUREMENTS.md, The promotion gate](MEASUREMENTS.md#the-promotion-gate), decision in [ADR 5](docs/adr/0005-promotion-gate.md).
+* **Compare drift against the reference re-weighted to the window's hours.** Against the whole-day reference, hour-of-day PSI was 5.1 on a 3,000-transaction window and the alert fired before a drifted transaction was sent; z > 4 on the flag rate "fired on 17% of drift-free windows". Decision and reasons in [ADR 7](docs/adr/0007-drift-monitoring.md), runs in [MEASUREMENTS.md, Drift](MEASUREMENTS.md#drift).
+
+### What this does not cover
+
+The limits are in [Limits](#limits) above. The ones that matter when you lift the pattern: the data is generated, so the comparisons are the findings and "the 0.94 is not"; one Kafka partition, with no partitioning scheme yet for scaling the processor; the latency rule is exercised by unit tests only; the API has no authentication and the prediction log stores raw features; and none of the label-free drift monitors caught the tactics change both quickly and quietly ([ADR 7](docs/adr/0007-drift-monitoring.md)).
+
 ## Repository layout
 
 ```
