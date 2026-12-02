@@ -33,11 +33,13 @@ class Stack:
         self.fire_after_catchup_s: float | None = None
         self.psi = [0.05, 0.31, 0.12]
         self.dropped = [3, 7]
+        self.asked: list[list[str]] = []
 
         async def replay(*_: Any, **__: Any) -> tuple[list[dict[str, Any]], int]:
             return [{"sent": sent, "ok": sent}], sent
 
-        def logged_rows(_: int) -> int:
+        def logged_rows(ids: list[str]) -> int:
+            self.asked.append(ids)
             self.rows = min(self.rows + self.per_poll, self.cap)
             if self.rows >= sent and self.caught_up_at is None:
                 self.caught_up_at = time.monotonic()
@@ -55,7 +57,6 @@ class Stack:
             return {"log_dropped": self.dropped.pop(0) if len(self.dropped) > 1 else self.dropped[0], "log_queue": 0}
 
         monkeypatch.setattr(demo, "replay", replay)
-        monkeypatch.setattr(demo, "max_id", lambda: 0)
         monkeypatch.setattr(demo, "logged_rows", logged_rows)
         monkeypatch.setattr(demo, "firing", firing)
         monkeypatch.setattr(demo, "behavioural_psi", psi)
@@ -63,8 +64,18 @@ class Stack:
         monkeypatch.setattr(demo, "POLL_S", 0.01)
 
 
+# Shuffled on purpose: the replay sends in event-time order, not in frame order.
+TX = pd.DataFrame(
+    {
+        "ts": pd.date_range("2026-01-02", periods=150, freq="s", tz="UTC")[::-1],
+        "txn_id": [f"t_{i}" for i in range(150)][::-1],
+    }
+)
+OFFSET = 10
+
+
 def run_phase() -> dict[str, Any]:
-    return asyncio.run(drift_phase(pd.DataFrame(), pd.Timestamp("2026-01-01"), 0, 100, timings=TINY))
+    return asyncio.run(drift_phase(TX, pd.Timestamp("2026-01-01", tz="UTC"), OFFSET, 100, timings=TINY))
 
 
 def test_the_deadline_is_catchup_plus_every_stage_of_the_chain() -> None:
@@ -141,6 +152,14 @@ def test_an_alert_that_fires_after_a_lagging_log_catches_up_is_seen(monkeypatch:
     assert watch["peak_behavioural_psi"] == 0.31
     assert watch["predlog_dropped"] == 4
     assert watch["chain"]["alert_for_s"] == TINY.alert_for_s
+
+
+def test_only_the_replays_own_transactions_count_towards_the_catch_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    stack = Stack(monkeypatch, sent=100, per_poll=100)
+    run_phase()
+    # rows 10..109 in event-time order; earlier phases' rows (0..9) and later ones are not asked about
+    assert stack.asked
+    assert all(ids == [f"t_{i}" for i in range(OFFSET, OFFSET + 100)] for ids in stack.asked)
 
 
 def test_a_miss_records_what_makes_it_diagnosable(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -144,11 +144,11 @@ def health() -> dict[str, Any]:
     return out
 
 
-def logged_rows(first_id: int) -> int:
-    """Champion rows the prediction log has written since ``first_id``: what the monitor reads."""
+def logged_rows(txn_ids: list[str]) -> int:
+    """Transactions of this replay whose champion row the prediction log has written: what the monitor reads."""
     with psycopg.connect(PG_DSN) as conn:
         row = conn.execute(
-            "SELECT count(*) FROM predictions WHERE role = 'champion' AND id > %s", (first_id,)
+            "SELECT count(DISTINCT txn_id) FROM predictions WHERE role = 'champion' AND txn_id = ANY(%s)", (txn_ids,)
         ).fetchone()
     return int(row[0]) if row else 0
 
@@ -206,7 +206,8 @@ async def drift_phase(
     chain: Chain = timings if timings is not None else await asyncio.to_thread(prometheus_chain)
     info: dict[str, Any] = {}
     stop, fired = asyncio.Event(), asyncio.Event()
-    first_id = await asyncio.to_thread(max_id)  # earlier phases have drained: the shadow gate needed their rows
+    # This replay's own transactions: rows left in the log's queue from an earlier phase cannot count.
+    sent_ids = tx[tx.ts >= start].sort_values("ts")["txn_id"].iloc[offset : offset + n].tolist()
     dropped_before: int | None
     try:
         dropped_before = int((await asyncio.to_thread(health))["log_dropped"])
@@ -221,7 +222,7 @@ async def drift_phase(
 
     def caught_up_or_fired() -> bool:
         nonlocal rows
-        rows = logged_rows(first_id)
+        rows = logged_rows(sent_ids)
         return rows >= target or fired.is_set()  # nothing left to wait for once it has fired
 
     waited = await wait_until(caught_up_or_fired, LOG_CATCHUP_CAP_S)

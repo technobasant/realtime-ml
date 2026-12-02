@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `make demo`: the drift phase no longer gives up a fixed 40 s after the replay. On a host
+  where the API's prediction log runs behind the sender it waited for too little and
+  recorded `"fired": false`. It now waits until the log holds the replay's own champion rows,
+  then watches until the alert fires or the monitor, Prometheus and `for:` stages have had
+  time to finish. The drift section of `results/live.json` gains a `watch` block: log
+  catch-up seconds, the deadline used, the peak behavioural PSI and the log's dropped count.
+
 ## 0.1.0 — 2026-10
 
 First release.
