@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -15,7 +16,7 @@ import pandas as pd
 import pytest
 
 from rtml import demo
-from rtml.demo import Chain, drift_phase, prometheus_chain, seconds, wait_until, watch_deadline_s
+from rtml.demo import Chain, ConsumerLag, drift_phase, prometheus_chain, seconds, wait_until, watch_deadline_s
 
 TINY = Chain(
     monitor_every_s=0.1, monitor_compute_s=0.1, scrape_s=0.05, eval_s=0.05, alert_for_s=0.1, margin_s=0.1
@@ -34,6 +35,14 @@ class Stack:
         self.psi = [0.05, 0.31, 0.12]
         self.dropped = [3, 7]
         self.asked: list[list[str]] = []
+        self.lags = [0, 340, 120, 0]
+
+        class FakeLag:
+            def read(inner) -> int:
+                return self.lags.pop(0) if len(self.lags) > 1 else self.lags[0]
+
+            def close(inner) -> None:
+                pass
 
         async def replay(*_: Any, **__: Any) -> tuple[list[dict[str, Any]], int]:
             return [{"sent": sent, "ok": sent}], sent
@@ -56,6 +65,7 @@ class Stack:
         def health() -> dict[str, Any]:
             return {"log_dropped": self.dropped.pop(0) if len(self.dropped) > 1 else self.dropped[0], "log_queue": 0}
 
+        monkeypatch.setattr(demo, "ConsumerLag", FakeLag)
         monkeypatch.setattr(demo, "replay", replay)
         monkeypatch.setattr(demo, "logged_rows", logged_rows)
         monkeypatch.setattr(demo, "firing", firing)
@@ -151,6 +161,7 @@ def test_an_alert_that_fires_after_a_lagging_log_catches_up_is_seen(monkeypatch:
     assert watch["watched_s"] < watch["deadline_s"]
     assert watch["peak_behavioural_psi"] == 0.31
     assert watch["predlog_dropped"] == 4
+    assert watch["peak_processor_lag_msgs"] == 340
     assert watch["chain"]["alert_for_s"] == TINY.alert_for_s
 
 
@@ -184,3 +195,32 @@ def test_a_log_that_never_catches_up_is_waited_for_up_to_its_cap(
     assert watch["log_rows_written"] == 60
     assert watch["log_rows_expected"] == 100
     assert watch["deadline_s"] == pytest.approx(0.2 + TINY.after_catch_up_s(), abs=0.05)
+
+
+class FakeKafka:
+    """A topic of two partitions: ``committed`` and ``end`` offsets per partition."""
+
+    def __init__(self, committed: list[int], end: list[int], low: int = 0) -> None:
+        self.committed_offsets, self.end, self.low = committed, end, low
+
+    def list_topics(self, topic: str, timeout: float) -> Any:
+        parts = dict.fromkeys(range(len(self.end)))
+        return SimpleNamespace(topics={topic: SimpleNamespace(partitions=parts)})
+
+    def committed(self, partitions: list[Any], timeout: float) -> list[Any]:
+        for tp, off in zip(partitions, self.committed_offsets, strict=True):
+            tp.offset = off
+        return partitions
+
+    def get_watermark_offsets(self, tp: Any, timeout: float) -> tuple[int, int]:
+        return self.low, self.end[tp.partition]
+
+
+def test_consumer_lag_is_the_end_offsets_less_the_committed_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(demo, "Consumer", lambda conf: FakeKafka([100, 250], [180, 250]))
+    assert ConsumerLag().read() == 80
+
+
+def test_a_group_with_no_commit_yet_lags_from_the_start_of_the_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(demo, "Consumer", lambda conf: FakeKafka([-1001, -1001], [30, 20], low=5))
+    assert ConsumerLag().read() == 25 + 15

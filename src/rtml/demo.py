@@ -25,15 +25,17 @@ from typing import Any
 import httpx
 import pandas as pd
 import psycopg
+from confluent_kafka import Consumer, KafkaException, TopicPartition
 
 from rtml import timeline as tl
-from rtml.config import DATA, MLFLOW_TRACKING_URI, PG_DSN, RESULTS
+from rtml.config import DATA, KAFKA_BOOTSTRAP, MLFLOW_TRACKING_URI, PG_DSN, RESULTS, TXN_TOPIC
 from rtml.dataset import day_ts, load
 from rtml.experiments.common import environment
 from rtml.gate import LATENCY_BUDGET_MS
 from rtml.monitor.service import EVERY_S as MONITOR_EVERY_S
 from rtml.serve.live import aliases, parity, run_live_gate, shadow_latency
 from rtml.serve.replay import Level, replay
+from rtml.stream.processor import GROUP as PROCESSOR_GROUP
 from rtml.train import Spec, fit, pit_frames, register
 
 API = os.environ.get("RTML_API", "http://localhost:8800")
@@ -159,7 +161,31 @@ def behavioural_psi() -> float | None:
     return float(result[0]["value"][1]) if result else None
 
 
-def poll_alert(name: str, out: dict[str, Any]) -> None:
+class ConsumerLag:
+    """The stream processor's lag: messages on the topic that its consumer group has not committed.
+
+    The features the API serves, and so the features the monitor sees, come from the online store
+    the processor fills from this topic: while it lags, a drifted payment is scored on features
+    that predate it.
+    """
+
+    def __init__(self, group: str = PROCESSOR_GROUP) -> None:
+        self.consumer = Consumer({"bootstrap.servers": KAFKA_BOOTSTRAP, "group.id": group, "enable.auto.commit": False})
+        parts = self.consumer.list_topics(TXN_TOPIC, timeout=5).topics[TXN_TOPIC].partitions
+        self.partitions = [TopicPartition(TXN_TOPIC, p) for p in parts]
+
+    def read(self) -> int:
+        lag = 0
+        for tp in self.consumer.committed(self.partitions, timeout=5):
+            low, high = self.consumer.get_watermark_offsets(tp, timeout=5)
+            lag += max(high - (tp.offset if tp.offset >= 0 else low), 0)  # no commit yet: from the start
+        return lag
+
+    def close(self) -> None:
+        self.consumer.close()
+
+
+def poll_alert(name: str, out: dict[str, Any], lag: ConsumerLag | None = None) -> None:
     try:
         if firing(name) and "alert_at" not in out:
             out["alert_at"] = time.time()
@@ -171,12 +197,21 @@ def poll_alert(name: str, out: dict[str, Any]) -> None:
             out["peak_psi"] = psi_now
     except (httpx.HTTPError, KeyError, ValueError):
         pass
+    if lag is not None:
+        with contextlib.suppress(KafkaException):
+            out["peak_lag"] = max(lag.read(), out.get("peak_lag", 0))
 
 
-async def watch_alert(name: str, out: dict[str, Any], stop: asyncio.Event, fired: asyncio.Event | None = None) -> None:
-    """Poll Prometheus once a second until ``stop``; records when the alert fires and the PSI peak."""
+async def watch_alert(
+    name: str,
+    out: dict[str, Any],
+    stop: asyncio.Event,
+    fired: asyncio.Event | None = None,
+    lag: ConsumerLag | None = None,
+) -> None:
+    """Poll once a second until ``stop``: when the alert fires, the PSI peak and the processor's lag peak."""
     while not stop.is_set():
-        await asyncio.to_thread(poll_alert, name, out)
+        await asyncio.to_thread(poll_alert, name, out, lag)
         if "alert_at" in out and fired is not None:
             fired.set()
         await asyncio.sleep(POLL_S)
@@ -213,7 +248,12 @@ async def drift_phase(
         dropped_before = int((await asyncio.to_thread(health))["log_dropped"])
     except (httpx.HTTPError, KeyError, ValueError):
         dropped_before = None
-    watcher = asyncio.create_task(watch_alert(ALERT, info, stop, fired))
+    lag: ConsumerLag | None
+    try:
+        lag = await asyncio.to_thread(ConsumerLag)
+    except KafkaException:
+        lag = None
+    watcher = asyncio.create_task(watch_alert(ALERT, info, stop, fired, lag))
     t0 = time.time()
     res, _ = await replay(tx, [Level(100, n)], API, start, offset)
     returned = time.monotonic()
@@ -233,6 +273,8 @@ async def drift_phase(
     watched_s = time.monotonic() - returned
     stop.set()
     await watcher
+    if lag is not None:
+        lag.close()
     try:
         state = await asyncio.to_thread(health)
         dropped = int(state["log_dropped"]) - dropped_before if dropped_before is not None else None
@@ -249,6 +291,7 @@ async def drift_phase(
         "watched_s": round(watched_s, 1),
         "chain": asdict(chain),
         "peak_behavioural_psi": round(info["peak_psi"], 3) if "peak_psi" in info else None,
+        "peak_processor_lag_msgs": info.get("peak_lag"),
         "predlog_dropped": dropped,
         "predlog_queue_at_end": queued,
     }

@@ -29,6 +29,8 @@ from rtml.store import get_store
 
 log = logging.getLogger("rtml.processor")
 
+GROUP = "rtml-processor"  # the consumer group the demo reads the lag of
+
 EVENTS = Counter("rtml_stream_events_total", "Transactions consumed")
 PUSH_S = Histogram(
     "rtml_stream_push_seconds", "Feast push per batch", buckets=(0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1)
@@ -110,7 +112,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--day", type=int, default=int(os.environ.get("RTML_REPLAY_DAY", "77")), help="replay start day")
-    p.add_argument("--group", default="rtml-processor")
+    p.add_argument("--group", default=GROUP)
     p.add_argument("--metrics-port", type=int, default=9101)
     a = p.parse_args()
     _, cfg = load(DATA)
