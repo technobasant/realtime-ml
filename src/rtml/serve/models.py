@@ -19,6 +19,21 @@ from rtml.features.defs import model_matrix, request_row
 
 log = logging.getLogger(__name__)
 
+# MlflowException.error_code is the name of the code. An alias that was never set, or was
+# removed (the demo removes "challenger" when it promotes), is RESOURCE_DOES_NOT_EXIST on some
+# MLflow versions and, on the 3.x server, INVALID_PARAMETER_VALUE with "alias ... not found".
+# An unreachable server, a timeout or a 5xx is something else.
+ALIAS_MISSING = "RESOURCE_DOES_NOT_EXIST"
+
+
+def alias_missing(e: Exception) -> bool:
+    """True when the registry answered that the alias does not exist (not that it is down)."""
+    code = getattr(e, "error_code", None)
+    if code == ALIAS_MISSING:
+        return True
+    msg = str(e).lower()
+    return code == "INVALID_PARAMETER_VALUE" and "alias" in msg and "not found" in msg
+
 
 @dataclass(frozen=True)
 class Model:
@@ -47,7 +62,9 @@ def load(alias: str, tracking_uri: str = MLFLOW_TRACKING_URI, name: str = MODEL_
     mlflow.set_tracking_uri(tracking_uri)
     try:
         mv = MlflowClient().get_model_version_by_alias(name, alias)
-    except MlflowException:
+    except MlflowException as e:
+        if not alias_missing(e):
+            raise  # the registry is not answering: that is not "no such alias"
         return None
     booster = mlflow.lightgbm.load_model(f"models:/{name}/{mv.version}")
     return Model(
@@ -77,7 +94,9 @@ class Registry:
         for alias in self.models:
             try:
                 version = str(client.get_model_version_by_alias(MODEL_NAME, alias).version)
-            except MlflowException:
+            except MlflowException as e:
+                if not alias_missing(e):
+                    raise  # MLflow is unreachable, not the alias gone: keep serving the model we have
                 self.models[alias] = None
                 continue
             current = self.models[alias]

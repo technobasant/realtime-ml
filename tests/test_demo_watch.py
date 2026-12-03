@@ -7,6 +7,7 @@ the chain's intervals are scaled down to fractions of a second.
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -16,7 +17,18 @@ import pandas as pd
 import pytest
 
 from rtml import demo
-from rtml.demo import Chain, ConsumerLag, drift_phase, prometheus_chain, seconds, wait_until, watch_deadline_s
+from rtml.demo import (
+    Chain,
+    ConsumerLag,
+    counter_increase,
+    drift_phase,
+    prometheus_chain,
+    readable,
+    seconds,
+    wait_until,
+    watch_deadline_s,
+    with_observed_pass,
+)
 
 TINY = Chain(
     monitor_every_s=0.1, monitor_compute_s=0.1, scrape_s=0.05, eval_s=0.05, alert_for_s=0.1, margin_s=0.1
@@ -36,6 +48,8 @@ class Stack:
         self.dropped = [3, 7]
         self.asked: list[list[str]] = []
         self.lags = [0, 340, 120, 0]
+        self.pass_s = [0.01]  # the monitor's passes, as Prometheus reports them: well under the chain's allowance
+        self.errors = [1.0, 4.0]  # rtml_monitor_errors_total before and after
 
         class FakeLag:
             def read(inner) -> int:
@@ -62,6 +76,12 @@ class Stack:
         def psi() -> float | None:
             return self.psi.pop(0) if len(self.psi) > 1 else self.psi[0]
 
+        def pass_seconds() -> float | None:
+            return self.pass_s.pop(0) if len(self.pass_s) > 1 else self.pass_s[0]
+
+        def errors() -> float | None:
+            return self.errors.pop(0) if len(self.errors) > 1 else self.errors[0]
+
         def health() -> dict[str, Any]:
             return {"log_dropped": self.dropped.pop(0) if len(self.dropped) > 1 else self.dropped[0], "log_queue": 0}
 
@@ -71,6 +91,8 @@ class Stack:
         monkeypatch.setattr(demo, "firing", firing)
         monkeypatch.setattr(demo, "behavioural_psi", psi)
         monkeypatch.setattr(demo, "health", health)
+        monkeypatch.setattr(demo, "monitor_pass_seconds", pass_seconds)
+        monkeypatch.setattr(demo, "monitor_errors", errors)
         monkeypatch.setattr(demo, "POLL_S", 0.01)
 
 
@@ -224,3 +246,97 @@ def test_consumer_lag_is_the_end_offsets_less_the_committed_ones(monkeypatch: py
 def test_a_group_with_no_commit_yet_lags_from_the_start_of_the_log(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(demo, "Consumer", lambda conf: FakeKafka([-1001, -1001], [30, 20], low=5))
     assert ConsumerLag().read() == 25 + 15
+
+
+def test_the_compute_allowance_is_twice_the_longest_pass_when_that_is_more() -> None:
+    chain = Chain()  # 10 s allowance
+    assert with_observed_pass(chain, None) == chain
+    assert with_observed_pass(chain, 3.0) == chain  # 2 x 3 s is under the 10 s floor
+    slow = with_observed_pass(chain, 8.0)
+    assert slow.monitor_compute_s == 16.0
+    assert slow.after_catch_up_s() == chain.after_catch_up_s() + 6
+
+
+def test_a_slow_monitor_lengthens_the_deadline_and_is_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    stack = Stack(monkeypatch, sent=100, per_poll=100)  # the alert never fires
+    stack.pass_s = [0.05, 0.4, 0.1]  # peak 0.4 s: 0.8 s allowance against the 0.1 s the chain started with
+    watch = run_phase()["watch"]
+    assert watch["peak_monitor_pass_s"] == 0.4
+    assert watch["chain"]["monitor_compute_s"] == pytest.approx(0.8)
+    assert watch["deadline_s"] == pytest.approx(watch["log_catchup_s"] + TINY.after_catch_up_s() + 0.7, abs=0.2)
+    assert watch["watched_s"] >= watch["log_catchup_s"] + TINY.after_catch_up_s() + 0.7 - 0.05
+
+
+def test_a_fast_monitor_leaves_the_deadline_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    Stack(monkeypatch, sent=100, per_poll=100)
+    watch = run_phase()["watch"]
+    assert watch["peak_monitor_pass_s"] == 0.01
+    assert watch["chain"]["monitor_compute_s"] == TINY.monitor_compute_s
+
+
+def test_the_watch_records_how_many_passes_the_monitor_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    Stack(monkeypatch, sent=100, per_poll=100)
+    assert run_phase()["watch"]["monitor_errors"] == 3  # 1 before the replay, 4 after the watch
+
+
+def test_a_prometheus_that_cannot_be_read_leaves_the_monitor_fields_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    Stack(monkeypatch, sent=100, per_poll=100)
+
+    def down() -> float | None:
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(demo, "monitor_pass_seconds", down)
+    monkeypatch.setattr(demo, "monitor_errors", down)
+    watch = run_phase()["watch"]
+    assert watch["peak_monitor_pass_s"] is None
+    assert watch["monitor_errors"] is None
+    assert watch["chain"]["monitor_compute_s"] == TINY.monitor_compute_s
+
+
+def test_counter_increase_and_readable() -> None:
+    assert counter_increase(2.0, 5.0) == 3
+    assert counter_increase(2.0, 2.0) == 0
+    assert counter_increase(None, 5.0) is None
+    assert counter_increase(2.0, None) is None
+    assert counter_increase(40.0, 1.0) is None  # the monitor restarted: the counter began again
+    assert readable(lambda: 1.5) == 1.5
+
+    def down() -> float | None:
+        raise httpx.ConnectError("down")
+
+    assert readable(down) is None
+
+
+def test_the_monitors_series_are_queried_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[str] = []
+
+    def get(url: str, params: dict[str, str], **_: Any) -> httpx.Response:
+        asked.append(params["query"])
+        return httpx.Response(200, json={"data": {"result": [{"value": [0, "2.5"]}]}})
+
+    monkeypatch.setattr(httpx, "get", get)
+    assert demo.monitor_pass_seconds() == 2.5
+    assert demo.monitor_errors() == 2.5
+    assert asked == ["max(rtml_monitor_pass_seconds)", "sum(rtml_monitor_errors_total)"]
+
+
+def test_a_stack_that_has_already_run_a_demo_is_refused_before_any_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list[str] = []
+    monkeypatch.setattr(demo, "has_predictions", lambda: True)
+    monkeypatch.setattr(demo, "quick", lambda: ran.append("quick"))
+    monkeypatch.setattr(demo, "load", lambda *_: ran.append("load"))
+    for argv in (["demo"], ["demo", "--quick"]):
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as stop:
+            demo.main()
+        assert str(stop.value) == "the stack has already run a demo; run `make down && make up train serve` first"
+    assert ran == []
+
+
+def test_the_smoke_run_still_starts_on_a_fresh_stack(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list[str] = []
+    monkeypatch.setattr(demo, "has_predictions", lambda: False)
+    monkeypatch.setattr(demo, "quick", lambda: ran.append("quick"))
+    monkeypatch.setattr(sys, "argv", ["demo", "--quick"])
+    demo.main()
+    assert ran == ["quick"]

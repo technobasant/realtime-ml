@@ -13,6 +13,13 @@ and against no drift at all. See MEASUREMENTS for the numbers.
 * Reference: the training validation window (days 43–49), scored by the current champion.
 * Window: the champion's last 3,000 scored transactions, re-evaluated every 10 s. A count
   window behaves the same under a replay that compresses a day into minutes.
+* The window holds rows of the champion's current version only. After a promotion the old
+  version's rows say nothing about the new one, so the whole pass waits until 500 rows of
+  the new version are logged and the gauges keep their last values until then.
+* A pass that fails is logged and counted (`rtml_monitor_errors_total`) and the loop goes
+  on; `rtml_monitor_last_success_timestamp` and `rtml_monitor_pass_seconds` say whether the
+  monitor is alive and how long a pass takes. A pass that found too few rows counts as
+  alive. A transaction sent by hand is not in the label table: it counts as unlabelled.
 * Feature PSI alerts exclude `account_age_days` and `cust_chargebacks_90d`. Both trend
   with the calendar; against a fixed reference they reached PSI 0.2 within weeks with
   nothing changed, and they were the only features that ever fired offline.

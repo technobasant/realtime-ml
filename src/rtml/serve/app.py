@@ -4,13 +4,19 @@ The challenger's score is computed on a separate thread after the response is bu
 only ever written to the prediction log. The response carries the champion's decision
 and nothing else.
 
-The endpoint is ``async`` and does its few milliseconds of work inline. Run in the
+The endpoint is ``async`` and does its few milliseconds of model work inline. Run in the
 thread pool instead, overlapping requests fought over the GIL and the p99 at 25
 requests/s was 85 ms for 4 ms of work; see the failure log in the README.
+
+Only the Redis read leaves the event loop, into a small dedicated pool: it is the one call
+that can block for a long time (a stalled or unreachable Redis), and inline it would stall
+every request, not just its own. The client has a socket timeout, a Redis error answers 503,
+and a backlog of stalled reads is shed with a 503 instead of queueing without bound.
 """
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import logging
 import math
@@ -19,13 +25,17 @@ import queue
 import threading
 import time
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Response
+import redis.exceptions
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, Field
 
 from rtml.config import PG_DSN
 from rtml.serve.models import Registry
@@ -44,18 +54,22 @@ SCORED = Counter("rtml_scored_total", "Transactions scored", ["role"])
 MISSING = Counter("rtml_missing_features_total", "Stored features absent online (new entity)", ["feature"])
 SHADOW_BACKLOG = Gauge("rtml_shadow_backlog", "Transactions waiting for the challenger")
 SHADOW_DROPPED = Counter("rtml_shadow_dropped_total", "Shadow work dropped because the queue was full")
+SHADOW_ERRORS = Counter("rtml_shadow_errors_total", "Challenger scorings that raised; the loop carries on")
+FETCH_ERRORS = Counter(
+    "rtml_feature_fetch_errors_total", "Online reads that failed or were shed (answered 503)", ["reason"]
+)
 
 FEATURE_NAMES = [r.split(":")[1] for r in FEATURE_REFS]
 
 
 class Txn(BaseModel):
     txn_id: str
-    ts: datetime
+    ts: AwareDatetime  # a naive timestamp has no time zone to be converted from: reject it
     customer_id: str
     card_id: str
     device_id: str
     merchant_category: str
-    amount: float
+    amount: float = Field(gt=0, allow_inf_nan=False)
     country: str
 
 
@@ -72,34 +86,54 @@ writer = Writer(os.environ.get("RTML_PG_DSN", PG_DSN))
 shadow_q: queue.Queue[tuple[dict[str, Any], datetime, str, float]] = queue.Queue(maxsize=10_000)
 store: Any = None
 
+# Socket timeout on the Redis client. Well above the read's p99 (a few ms), so only a real
+# stall trips it; below the point where a caller has given up.
+REDIS_TIMEOUT_S = float(os.environ.get("RTML_REDIS_TIMEOUT_S", "0.5"))
+FETCH_THREADS = int(os.environ.get("RTML_FETCH_THREADS", "8"))
+FETCH_BACKLOG = FETCH_THREADS * 4
+fetch_pool = ThreadPoolExecutor(max_workers=FETCH_THREADS, thread_name_prefix="fetch")
+_fetching = 0  # reads in the pool or waiting for it; touched only on the event loop's thread
+# What an unreachable or stalled Redis raises: redis-py wraps socket errors, but not every OS error.
+STORE_ERRORS = (redis.exceptions.RedisError, ConnectionError, TimeoutError)
+
+
+def _shadow_one(rec: dict[str, Any], ts: datetime, champion_version: str, fetch_ms: float) -> None:
+    challenger = registry.models["challenger"]
+    if challenger is None or challenger.version == champion_version:
+        return
+    t0 = time.perf_counter()
+    s = challenger.score_one(rec)
+    ms = (time.perf_counter() - t0) * 1000
+    MODEL_S.labels("challenger").observe(ms / 1000)
+    SCORES.labels("challenger").observe(s)
+    SCORED.labels("challenger").inc()
+    flagged = s >= challenger.threshold
+    if flagged:
+        FLAGS.labels("challenger").inc()
+    writer.put(
+        Prediction(
+            rec["txn_id"], ts, "challenger", challenger.version, s, flagged, challenger.threshold, ms, fetch_ms, rec
+        )
+    )
+
 
 def _shadow_loop() -> None:
+    """One bad item must not end shadow scoring for the life of the process."""
     while True:
-        rec, ts, champion_version, fetch_ms = shadow_q.get()
+        item = shadow_q.get()
         SHADOW_BACKLOG.set(shadow_q.qsize())
-        challenger = registry.models["challenger"]
-        if challenger is None or challenger.version == champion_version:
-            continue
-        t0 = time.perf_counter()
-        s = challenger.score_one(rec)
-        ms = (time.perf_counter() - t0) * 1000
-        MODEL_S.labels("challenger").observe(ms / 1000)
-        SCORES.labels("challenger").observe(s)
-        SCORED.labels("challenger").inc()
-        flagged = s >= challenger.threshold
-        if flagged:
-            FLAGS.labels("challenger").inc()
-        writer.put(
-            Prediction(
-                rec["txn_id"], ts, "challenger", challenger.version, s, flagged, challenger.threshold, ms, fetch_ms, rec
-            )
-        )
+        try:
+            _shadow_one(*item)
+        except Exception:
+            SHADOW_ERRORS.inc()
+            log.exception("shadow scoring failed for %s", item[0].get("txn_id"))
+        SHADOW_BACKLOG.set(shadow_q.qsize())
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     global store
-    store = get_store(apply=False)
+    store = get_store(apply=False, redis_timeout_s=REDIS_TIMEOUT_S)
     registry.wait_ready()
     registry.start()
     writer.start()
@@ -114,6 +148,14 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="realtime-ml", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_: Request, exc: RequestValidationError) -> JSONResponse:
+    """422 with where and why, without echoing the input back: FastAPI's default body includes it,
+    and a NaN there cannot be encoded as JSON, so the answer to a bad amount was a 500."""
+    detail = [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]} for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 def fetch(txn: Txn) -> dict[str, Any]:
@@ -131,13 +173,31 @@ def fetch(txn: Txn) -> dict[str, Any]:
     return out
 
 
+async def fetch_async(txn: Txn) -> dict[str, Any]:
+    """The Redis read in the fetch pool. Timing stays meaningful: the caller measures from before
+    the hand-off to after the result, so queueing for a pool thread counts as fetch time."""
+    global _fetching
+    if _fetching >= FETCH_BACKLOG:
+        FETCH_ERRORS.labels("backlog").inc()
+        raise HTTPException(503, "feature fetch backlog")
+    _fetching += 1
+    try:
+        return await asyncio.get_running_loop().run_in_executor(fetch_pool, fetch, txn)
+    except STORE_ERRORS as e:
+        FETCH_ERRORS.labels("timeout" if isinstance(e, TimeoutError | redis.exceptions.TimeoutError) else "error").inc()
+        log.warning("online store read failed: %s", e)
+        raise HTTPException(503, "online store unavailable") from None
+    finally:
+        _fetching -= 1
+
+
 @app.post("/score", response_model=Decision)
 async def score(txn: Txn) -> Decision:
     champion = registry.models["champion"]
     if champion is None:
         raise HTTPException(503, "no champion model")
     t0 = time.perf_counter()
-    stored = fetch(txn)
+    stored = await fetch_async(txn)
     t1 = time.perf_counter()
     rec = {**txn.model_dump(mode="json"), **stored}
     s = champion.score_one(rec)
@@ -166,14 +226,19 @@ async def score(txn: Txn) -> Decision:
 
 
 @app.get("/healthz")
-def healthz() -> dict[str, Any]:
-    return {
+def healthz() -> JSONResponse:
+    """200 while the prediction-log writer is running, 503 once its thread has died: the API
+    would keep scoring and silently lose every log row, so the container health check must see it."""
+    alive = writer.alive
+    body = {
         "models": {k: (m.version if m else None) for k, m in registry.models.items()},
+        "log_writer_alive": alive,
         "log_written": writer.written,
         "log_dropped": writer.dropped,
         "log_queue": writer.q.qsize(),
         "shadow_backlog": shadow_q.qsize(),
     }
+    return JSONResponse(body, status_code=200 if alive else 503)
 
 
 @app.get("/metrics")

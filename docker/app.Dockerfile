@@ -11,3 +11,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 RUN uv sync --frozen --no-dev
 ENV RTML_ROOT=/app RTML_DATA=/app/data/stack RTML_RESULTS=/app/results PYTHONUNBUFFERED=1
+# Not root. Compose runs the containers as the host user (RTML_UID:RTML_GID, set by the Makefile) so
+# files written to the ./data and ./results bind mounts belong to whoever ran `make`; that uid has
+# no passwd entry, so HOME points somewhere writable for libraries that keep a cache there.
+ENV HOME=/tmp
+USER 10001:10001

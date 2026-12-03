@@ -79,13 +79,17 @@ def firing(name: str) -> bool:
 SCRAPE_S = 5.0
 EVAL_S = 5.0
 ALERT_FOR_S = 15.0
-MONITOR_COMPUTE_S = 10.0  # one monitor pass: 3,000 rows read back, PSI and KS per feature (an upper bound)
+# One monitor pass: 3,000 rows read back, PSI and KS per feature. The floor of the allowance: the watch
+# raises it to twice the longest pass Prometheus reports (``rtml_monitor_pass_seconds``) when that is more.
+MONITOR_COMPUTE_S = 10.0
 WATCH_MARGIN_S = 15.0
 LOG_CATCHUP_CAP_S = 120.0  # longest the demo waits for the prediction log to hold every row
 WATCH_CAP_S = 180.0  # longest the whole wait after the replay returns, catch-up included
 POLL_S = 1.0
 ALERT = "FeatureDrift"
 PSI_QUERY = 'max(rtml_feature_psi{kind="behavioural"})'  # the FeatureDrift expression, without the threshold
+PASS_QUERY = "max(rtml_monitor_pass_seconds)"
+ERRORS_QUERY = "sum(rtml_monitor_errors_total)"
 
 
 @dataclass(frozen=True)
@@ -113,6 +117,13 @@ class Chain:
 def watch_deadline_s(catchup_s: float, chain: Chain, cap_s: float = WATCH_CAP_S) -> float:
     """Seconds after the replay returns at which to stop watching: catch-up, then the chain."""
     return min(catchup_s + chain.after_catch_up_s(), cap_s)
+
+
+def with_observed_pass(chain: Chain, peak_pass_s: float | None) -> Chain:
+    """The chain with the monitor's compute allowance set to twice the longest pass seen, if that is more."""
+    if peak_pass_s is None:
+        return chain
+    return replace(chain, monitor_compute_s=max(chain.monitor_compute_s, 2 * peak_pass_s))
 
 
 def seconds(duration: str) -> float:
@@ -155,10 +166,40 @@ def logged_rows(txn_ids: list[str]) -> int:
     return int(row[0]) if row else 0
 
 
+def prom_scalar(query: str) -> float | None:
+    """The newest scraped value of an instant query, or ``None`` when Prometheus has no series for it."""
+    result = httpx.get(f"{PROM}/api/v1/query", params={"query": query}, timeout=5).json()["data"]["result"]
+    return float(result[0]["value"][1]) if result else None
+
+
 def behavioural_psi() -> float | None:
     """The newest scraped value of the expression the alert is built on."""
-    result = httpx.get(f"{PROM}/api/v1/query", params={"query": PSI_QUERY}, timeout=5).json()["data"]["result"]
-    return float(result[0]["value"][1]) if result else None
+    return prom_scalar(PSI_QUERY)
+
+
+def monitor_pass_seconds() -> float | None:
+    """How long the drift monitor's last pass took, as scraped."""
+    return prom_scalar(PASS_QUERY)
+
+
+def monitor_errors() -> float | None:
+    """Passes the drift monitor has failed so far, as scraped."""
+    return prom_scalar(ERRORS_QUERY)
+
+
+def counter_increase(before: float | None, after: float | None) -> int | None:
+    """What a counter rose by between two reads; ``None`` if one is unreadable or it was reset by a restart."""
+    if before is None or after is None or after < before:
+        return None
+    return round(after - before)
+
+
+def readable(fn: Callable[[], float | None]) -> float | None:
+    """``fn()``, or ``None`` when Prometheus cannot be read."""
+    try:
+        return fn()
+    except (httpx.HTTPError, KeyError, ValueError):
+        return None
 
 
 class ConsumerLag:
@@ -191,12 +232,12 @@ def poll_alert(name: str, out: dict[str, Any], lag: ConsumerLag | None = None) -
             out["alert_at"] = time.time()
     except (httpx.HTTPError, KeyError, ValueError):
         pass
-    try:
-        psi_now = behavioural_psi()
-        if psi_now is not None and psi_now > out.get("peak_psi", float("-inf")):
-            out["peak_psi"] = psi_now
-    except (httpx.HTTPError, KeyError, ValueError):
-        pass
+    psi_now = readable(behavioural_psi)
+    if psi_now is not None and psi_now > out.get("peak_psi", float("-inf")):
+        out["peak_psi"] = psi_now
+    pass_s = readable(monitor_pass_seconds)
+    if pass_s is not None and pass_s > out.get("peak_pass_s", float("-inf")):
+        out["peak_pass_s"] = pass_s
     if lag is not None:
         with contextlib.suppress(KafkaException):
             out["peak_lag"] = max(lag.read(), out.get("peak_lag", 0))
@@ -253,6 +294,7 @@ async def drift_phase(
         lag = await asyncio.to_thread(ConsumerLag)
     except KafkaException:
         lag = None
+    errors_before = await asyncio.to_thread(readable, monitor_errors)
     watcher = asyncio.create_task(watch_alert(ALERT, info, stop, fired, lag))
     t0 = time.time()
     res, _ = await replay(tx, [Level(100, n)], API, start, offset)
@@ -267,12 +309,22 @@ async def drift_phase(
 
     waited = await wait_until(caught_up_or_fired, LOG_CATCHUP_CAP_S)
     catchup_s = waited if rows >= target else None
-    deadline_s = watch_deadline_s(waited if waited is not None else LOG_CATCHUP_CAP_S, chain)
-    with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(fired.wait(), timeout=max(deadline_s - (time.monotonic() - returned), 0.0))
+    # The deadline follows the monitor's slowest pass seen so far, and is worked out again every poll: the
+    # passes after the catch-up are the ones the alert waits for, and one may be slower than any before it.
+    basis_s = waited if waited is not None else LOG_CATCHUP_CAP_S
+    while True:
+        used = with_observed_pass(chain, info.get("peak_pass_s"))
+        deadline_s = watch_deadline_s(basis_s, used)
+        remaining_s = deadline_s - (time.monotonic() - returned)
+        if fired.is_set() or remaining_s <= 0:
+            break
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(fired.wait(), timeout=min(remaining_s, POLL_S))
+    chain = used
     watched_s = time.monotonic() - returned
     stop.set()
     await watcher
+    errors_after = await asyncio.to_thread(readable, monitor_errors)
     if lag is not None:
         lag.close()
     try:
@@ -289,13 +341,29 @@ async def drift_phase(
         "log_catchup_s": round(catchup_s, 1) if catchup_s is not None else None,
         "deadline_s": round(deadline_s, 1),
         "watched_s": round(watched_s, 1),
-        "chain": asdict(chain),
+        "chain": asdict(chain),  # the monitor's compute allowance is the one the deadline used
+        "peak_monitor_pass_s": round(info["peak_pass_s"], 2) if "peak_pass_s" in info else None,
+        # As scraped: an error in the last scrape interval is not yet counted.
+        "monitor_errors": counter_increase(errors_before, errors_after),
         "peak_behavioural_psi": round(info["peak_psi"], 3) if "peak_psi" in info else None,
         "peak_processor_lag_msgs": info.get("peak_lag"),
         "predlog_dropped": dropped,
         "predlog_queue_at_end": queued,
     }
     return info
+
+
+def has_predictions() -> bool:
+    with psycopg.connect(PG_DSN) as conn:
+        row = conn.execute("SELECT EXISTS (SELECT 1 FROM predictions)").fetchone()
+    return bool(row and row[0])
+
+
+def require_fresh_stack() -> None:
+    """The gate reads the whole shadow log and the monitor's window holds the newest rows: a second run
+    on the same stack would measure the first run's traffic as well."""
+    if has_predictions():
+        raise SystemExit("the stack has already run a demo; run `make down && make up train serve` first")
 
 
 def quick() -> None:
@@ -308,14 +376,17 @@ def quick() -> None:
     dec = run_live_gate(label_delay_days=30, latency_budget_ms=LATENCY_BUDGET_MS, apply=False)
     sent = sum(lv["sent"] for lv in levels)
     errors = sum(lv["errors"] for lv in levels)
+    lost = sum(lv.get("publish_failed", 0) + lv.get("publish_unflushed", 0) for lv in levels)
     print(json.dumps({"latency": levels, "parity": par, "gate": dec.reason}, indent=2, default=str))
     assert errors == 0, f"{errors} failed requests"
+    assert lost == 0, f"{lost} transactions never reached Kafka"
     assert par["rows"] == sent, f"logged {par['rows']} of {sent}"
     assert dec.n_paired == sent, f"shadow scored {dec.n_paired} of {sent}"
     assert par["row_parity_pct"] > 90, "served features disagree with the point-in-time join"
 
 
 def main() -> None:
+    require_fresh_stack()
     if "--quick" in sys.argv:
         quick()
         return

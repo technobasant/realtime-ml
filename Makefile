@@ -2,6 +2,9 @@
 # The offline measurements need no containers: `make experiments`.
 
 COMPOSE := docker compose
+# The app containers run as you, not root: files they write to data/ and results/ are yours.
+export RTML_UID ?= $(shell id -u)
+export RTML_GID ?= $(shell id -g)
 RUN     := $(COMPOSE) run --rm tools
 # The stack's dataset: seed 7, prices up 50% from day 78 so the drift alert has
 # something to find while the demo replays into it.

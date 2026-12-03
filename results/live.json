@@ -6,129 +6,137 @@
     "cpus": "8",
     "cpu": ""
   },
-  "started": "2026-10-14T01:55:04Z",
+  "started": "2026-12-03T10:52:57Z",
   "models_before": {
     "champion": "1",
     "challenger": "2"
   },
   "warmup": {
-    "started_at": 1791942905.3017352,
+    "started_at": 1796295178.3352637,
     "target_rps": 25,
     "sent": 500,
     "ok": 500,
     "errors": 0,
     "achieved_rps": 25.0,
     "client_ms": {
-      "p50": 2.21,
-      "p95": 13.83,
-      "p99": 132.52,
-      "max": 581.91
+      "p50": 2.27,
+      "p95": 6.1,
+      "p99": 9.91,
+      "max": 207.26
     },
     "server_ms": {
-      "p50": 0.76,
-      "p95": 2.13,
-      "p99": 22.4,
-      "max": 65.22
+      "p50": 0.89,
+      "p95": 2.38,
+      "p99": 5.09,
+      "max": 24.17
     },
     "first_txn": "t_748556",
-    "last_txn": "t_749055"
+    "last_txn": "t_749055",
+    "publish_failed": 0,
+    "publish_unflushed": 0
   },
   "latency": [
     {
-      "started_at": 1791942927.2776544,
+      "started_at": 1796295200.319344,
       "target_rps": 25,
       "sent": 2000,
       "ok": 2000,
       "errors": 0,
       "achieved_rps": 25.0,
       "client_ms": {
-        "p50": 2.04,
-        "p95": 6.81,
-        "p99": 56.61,
-        "max": 286.01
+        "p50": 2.02,
+        "p95": 3.7,
+        "p99": 8.21,
+        "max": 26.79
       },
       "server_ms": {
-        "p50": 0.73,
-        "p95": 1.9,
-        "p99": 3.94,
-        "max": 90.93
+        "p50": 0.8,
+        "p95": 1.46,
+        "p99": 3.42,
+        "max": 14.28
       },
       "first_txn": "t_749056",
-      "last_txn": "t_751055"
+      "last_txn": "t_751055",
+      "publish_failed": 0,
+      "publish_unflushed": 0
     },
     {
-      "started_at": 1791943009.2847629,
+      "started_at": 1796295282.3233008,
       "target_rps": 50,
       "sent": 3000,
       "ok": 3000,
       "errors": 0,
       "achieved_rps": 50.0,
       "client_ms": {
-        "p50": 1.77,
-        "p95": 5.7,
-        "p99": 33.88,
-        "max": 177.89
+        "p50": 1.64,
+        "p95": 3.52,
+        "p99": 8.23,
+        "max": 65.19
       },
       "server_ms": {
-        "p50": 0.63,
-        "p95": 1.64,
-        "p99": 4.33,
-        "max": 133.43
+        "p50": 0.67,
+        "p95": 1.36,
+        "p99": 3.42,
+        "max": 27.24
       },
       "first_txn": "t_751056",
-      "last_txn": "t_754055"
+      "last_txn": "t_754055",
+      "publish_failed": 0,
+      "publish_unflushed": 0
     },
     {
-      "started_at": 1791943071.3389604,
+      "started_at": 1796295344.3360345,
       "target_rps": 100,
       "sent": 4000,
       "ok": 4000,
       "errors": 0,
       "achieved_rps": 100.0,
       "client_ms": {
-        "p50": 1.61,
-        "p95": 19.84,
-        "p99": 256.91,
-        "max": 692.89
+        "p50": 1.35,
+        "p95": 3.28,
+        "p99": 9.51,
+        "max": 29.24
       },
       "server_ms": {
-        "p50": 0.54,
-        "p95": 1.69,
-        "p99": 3.53,
-        "max": 69.45
+        "p50": 0.55,
+        "p95": 1.27,
+        "p99": 3.38,
+        "max": 14.31
       },
       "first_txn": "t_754056",
-      "last_txn": "t_758055"
+      "last_txn": "t_758055",
+      "publish_failed": 0,
+      "publish_unflushed": 0
     }
   ],
   "parity": {
     "rows": 9500,
-    "row_parity_pct": 99.905,
-    "row_parity_pct_fraud": 95.833,
-    "row_parity_pct_legit": 99.957,
+    "row_parity_pct": 99.884,
+    "row_parity_pct_fraud": 96.667,
+    "row_parity_pct_legit": 99.925,
     "mismatch_pct_by_feature": {
-      "cust_txn_count_1h": 0.011,
-      "cust_txn_count_24h": 0.021,
-      "cust_amount_sum_24h": 0.032,
-      "cust_txn_count_7d": 0.011,
-      "cust_amount_mean_7d": 0.032,
-      "cust_last_txn_epoch": 0.032,
-      "dev_txn_count_1h": 0.063,
+      "cust_txn_count_1h": 0.042,
+      "cust_txn_count_24h": 0.042,
+      "cust_amount_sum_24h": 0.063,
+      "cust_txn_count_7d": 0.042,
+      "cust_amount_mean_7d": 0.063,
+      "cust_last_txn_epoch": 0.063,
+      "dev_txn_count_1h": 0.074,
       "dev_distinct_cards_1h": 0.053,
-      "dev_distinct_customers_24h": 0.053,
-      "dev_amount_sum_1h": 0.074,
-      "cd_txn_count_30d": 0.032
+      "dev_distinct_customers_24h": 0.042,
+      "dev_amount_sum_1h": 0.105,
+      "cd_txn_count_30d": 0.074
     },
     "mismatch_by_fraud_type": {
-      "account_takeover": 0.0,
-      "card_testing": 5.62,
+      "account_takeover": 4.55,
+      "card_testing": 3.37,
       "lone_anomaly": 0.0,
-      "none": 0.04
+      "none": 0.07
     }
   },
   "gate_better": {
     "promote": true,
-    "reason": "promote: saves 0.1367/txn (95% CI 0.0749 to 0.2098, p<0.001), p99 0.04 ms",
+    "reason": "promote: saves 0.1367/txn (95% CI 0.0749 to 0.2098, p<0.001), p99 0.03 ms",
     "n_paired": 9500,
     "frauds": 110,
     "champion_cost_per_txn": 0.2764684210526316,
@@ -144,46 +152,69 @@
     "mcnemar_p": 1.0754075870962743e-14,
     "improved": 101,
     "regressed": 19,
-    "challenger_p99_ms": 0.04166890954365947,
+    "challenger_p99_ms": 0.031793217058293494,
     "latency_budget_ms": 2.0
   },
-  "promotion_pickup_s": 6.1,
+  "promotion_pickup_s": 4.0,
   "drift": {
     "drift_day": 78,
     "inflation": 1.5,
     "alert": "FeatureDrift",
     "fired": true,
-    "seconds_after_first_drifted_txn": 49.0,
+    "seconds_after_first_drifted_txn": 33.5,
     "replay": {
-      "started_at": 1791943168.5956283,
+      "started_at": 1796295439.3818078,
       "target_rps": 100,
       "sent": 5288,
       "ok": 5288,
       "errors": 0,
       "achieved_rps": 100.0,
       "client_ms": {
-        "p50": 1.61,
-        "p95": 8.22,
-        "p99": 33.29,
-        "max": 196.38
+        "p50": 1.42,
+        "p95": 4.01,
+        "p99": 20.11,
+        "max": 113.47
       },
       "server_ms": {
-        "p50": 0.55,
-        "p95": 1.81,
-        "p99": 4.71,
-        "max": 30.34
+        "p50": 0.57,
+        "p95": 1.52,
+        "p99": 8.23,
+        "max": 62.05
       },
       "first_txn": "t_758344",
       "last_txn": "t_763343",
       "parts_started_at": [
-        1791943164.1974614,
-        1791943168.5956283
+        1796295435.2153797,
+        1796295439.3818078
       ],
       "parts_sent": [
         288,
         5000
       ],
-      "note": "split at midnight; percentiles from the larger part"
+      "note": "split at midnight; percentiles from the larger part",
+      "publish_failed": 0,
+      "publish_unflushed": 0
+    },
+    "watch": {
+      "log_rows_expected": 5288,
+      "log_rows_written": 5288,
+      "log_catchup_s": 0.0,
+      "deadline_s": 60.0,
+      "watched_s": 0.0,
+      "chain": {
+        "monitor_every_s": 10.0,
+        "monitor_compute_s": 10.0,
+        "scrape_s": 5.0,
+        "eval_s": 5.0,
+        "alert_for_s": 15.0,
+        "margin_s": 15.0
+      },
+      "peak_monitor_pass_s": 2.04,
+      "monitor_errors": 0,
+      "peak_behavioural_psi": 0.4,
+      "peak_processor_lag_msgs": 13,
+      "predlog_dropped": 0,
+      "predlog_queue_at_end": 0
     }
   },
   "gate_equal": {
@@ -204,7 +235,7 @@
     "mcnemar_p": 0.0654296875,
     "improved": 2,
     "regressed": 9,
-    "challenger_p99_ms": 0.3355480908066964,
+    "challenger_p99_ms": 0.053916999604552984,
     "latency_budget_ms": 2.0
   },
   "models_after": {
@@ -214,31 +245,31 @@
   "shadow_log_latency": {
     "challenger v2": {
       "n": 9500,
-      "model_p50_ms": 0.098,
-      "model_p99_ms": 1.233,
-      "fetch_p50_ms": 0.492,
-      "fetch_p99_ms": 3.426
+      "model_p50_ms": 0.148,
+      "model_p99_ms": 0.563,
+      "fetch_p50_ms": 0.541,
+      "fetch_p99_ms": 2.966
     },
     "challenger v3": {
       "n": 5288,
-      "model_p50_ms": 0.084,
-      "model_p99_ms": 1.278,
-      "fetch_p50_ms": 0.442,
-      "fetch_p99_ms": 4.032
+      "model_p50_ms": 0.126,
+      "model_p99_ms": 0.713,
+      "fetch_p50_ms": 0.489,
+      "fetch_p99_ms": 8.011
     },
     "champion v1": {
       "n": 9500,
-      "model_p50_ms": 0.141,
-      "model_p99_ms": 0.825,
-      "fetch_p50_ms": 0.492,
-      "fetch_p99_ms": 3.426
+      "model_p50_ms": 0.122,
+      "model_p99_ms": 0.571,
+      "fetch_p50_ms": 0.541,
+      "fetch_p99_ms": 2.966
     },
     "champion v2": {
       "n": 5288,
-      "model_p50_ms": 0.105,
-      "model_p99_ms": 0.765,
-      "fetch_p50_ms": 0.442,
-      "fetch_p99_ms": 4.032
+      "model_p50_ms": 0.088,
+      "model_p99_ms": 0.691,
+      "fetch_p50_ms": 0.489,
+      "fetch_p99_ms": 8.011
     }
   }
 }

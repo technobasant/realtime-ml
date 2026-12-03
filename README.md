@@ -29,10 +29,10 @@ the environment and every table.
 | What do late chargebacks do? | Training on everything with the labels known on the day ruins the threshold, not the ranking: AUC-PR 0.930, but recall 0.81 and 11.8 points of cost saving lost against training on rows matured 14 days. A week after a day's traffic only 52% of its frauds are known; 11% never will be |
 | How good is the model? | On two unseen weeks: AUC-PR 0.941, recall 0.954 at precision 0.668 flagging 1.2% of payments, **82.5% of fraud cost saved** (a hand-written rule: 20.7%). Brier 0.0018 — but **under-confident in its top 1%** (a score of 0.42 is fraud 67% of the time): it learned P(chargeback), not P(fraud) |
 | Do the two feature implementations agree? | SQL backfill and stream state machine: **100% of 68,273 rows identical**. A planted defect changed 16.8% of one feature and was caught — and left AUC-PR unchanged, so a model-level check would have passed it |
-| Do served features match training? | **99.905% of 9,500 live requests** served exactly the point-in-time features; card-testing rows 94.4%, because a day replayed in seven minutes puts burst attempts closer together than the stream's lag |
-| How fast is scoring? | Feature fetch plus model, inside the API: **p50 0.54–0.73 ms, p99 3.5–4.3 ms** at 25, 50 and 100 requests/s, 0 errors in 9,500. Seen by the client: p99 34–257 ms, a tail not yet explained |
-| Does the gate promote the right model? | Offline, 68,016 paired shadow transactions: v2 saves **$0.109 per transaction** (95% CI 0.085–0.137, p < 0.001) and is promoted; a reseeded copy (p = 0.35), an underfit model and an oversized one that only beats the weaker champion are refused. Live: v2 promoted at **$0.137** (0.075–0.210, p < 0.001) and served 6.1 s later; its reseeded twin refused |
-| Does drift monitoring work? | **Not well, and that is the finding.** When fraudsters went quiet (recall −3 to −9 points), feature and score PSI never fired on the real change; flag rate at \|z\| > 4 caught 5/5 in a median 48 h with **17% false alarms**; recall on arrived chargebacks caught 3/5, about 300 h late. Live, a 50% price rise fired the alert 49 s after the first drifted payment |
+| Do served features match training? | **99.884% of 9,500 live requests** served exactly the point-in-time features; card-testing rows 96.6%, because a day replayed in seven minutes puts burst attempts closer together than the stream's lag |
+| How fast is scoring? | Feature fetch plus model, inside the API: **p50 0.55–0.80 ms, p99 3.4 ms** at 25, 50 and 100 requests/s, 0 errors in 9,500. Seen by the client: **p99 8–10 ms**, down from 34–257 ms once the Redis read left the event loop |
+| Does the gate promote the right model? | Offline, 68,016 paired shadow transactions: v2 saves **$0.109 per transaction** (95% CI 0.085–0.137, p < 0.001) and is promoted; a reseeded copy (p = 0.35), an underfit model and an oversized one that only beats the weaker champion are refused. Live: v2 promoted at **$0.137** (0.075–0.210, p < 0.001) and served 4 s later; its reseeded twin refused |
+| Does drift monitoring work? | **Not well, and that is the finding.** When fraudsters went quiet (recall −3 to −9 points), feature and score PSI never fired on the real change; flag rate at \|z\| > 4 caught 5/5 in a median 48 h with **17% false alarms**; recall on arrived chargebacks caught 3/5, about 300 h late. Live, a 50% price rise fired the alert 33.5 s after the first drifted payment |
 
 Each failure here changed the design; the [failure log](#failure-log) lists what and where.
 
@@ -95,7 +95,44 @@ curl -s localhost:8800/score -H 'content-type: application/json' -d '{
   "amount": 42.5, "country": "US"}'
 ```
 
-MLflow is on :5050, Prometheus (alerts under `/alerts`) on :9095.
+### Ports, health and alerts
+
+Every port is published on `127.0.0.1` only: the API on :8800, MLflow on :5050, Prometheus on
+:9095, Redis on :6380, Postgres on :5433 and Kafka on :19092 (the broker advertises
+`localhost:19092` to host tools, which the loopback binding still serves). Nothing here has
+authentication or real credentials, so nothing is offered to the network; to reach a stack
+running on another machine, use an SSH tunnel.
+
+No container runs as root. The app containers run as you (the Makefile exports `RTML_UID` and
+`RTML_GID`), so files in `data/` and `results/` stay yours; if you call `docker compose` directly
+on Linux, export those two first.
+
+`GET /healthz` returns 200 with the model versions and the prediction log's `log_written`,
+`log_dropped`, `log_queue` and `log_writer_alive`. It returns **503** (same body) once the log
+writer's thread is no longer running: the API would otherwise go on scoring and silently lose
+every log row, and the container health check, which calls it, now sees that. The writer
+reconnects to Postgres with a capped backoff for as long as the database is away, retries a failed
+batch three times in one transaction and then counts it in `rtml_predlog_dropped_total`.
+`/score` answers 503 when Redis is unreachable or slow (a 0.5 s socket timeout, no retries) or
+when stalled reads have backed up, 422 for an `amount` that is not above zero or a `ts` without a
+time zone.
+
+There is **no Alertmanager**: nothing is paged or mailed. Alerts surface on Prometheus's own page,
+http://localhost:9095/alerts, and `severity` is only a label.
+
+| Alert | Fires when | Severity |
+|---|---|---|
+| `FeatureDrift` | a behavioural feature's PSI against the reference is over 0.2 | warn |
+| `FlagRateShift` | the champion's flag rate is more than 8 standard errors from its reference | warn |
+| `ScoringLatencyHigh` | p99 scoring latency is over 50 ms | page |
+| `StreamLagHigh` | p99 time from event to online store is over 1 s | warn |
+| `TargetDown` | the API, processor or monitor has not answered a scrape for 30 s | page |
+| `DriftMonitorStale` | the monitor has not finished a pass for 60 s (it is wedged, or Postgres or MLflow is gone) | page |
+| `PredictionLogDropping` | the prediction log dropped a row in the last 2 minutes | page |
+| `StreamBadRecords` | the processor skipped a message it could not parse in the last 5 minutes | warn |
+
+CI runs `promtool check rules` and `promtool check config` on these files, and the end-to-end job
+asks Prometheus for `rtml_monitor_window` and for the loaded rules after the smoke run.
 
 ## Decisions
 
@@ -135,6 +172,11 @@ What went wrong while building this, and what changed because of it.
 * **The load generator was in the measurement.** Publishing to Kafka from the replay's
   event loop put up to a second into client-side latency (p99 826 ms against 57 ms without
   it) while the server's timings stayed flat. The producer now has its own thread.
+* **The rest of the client tail was the Redis read.** With the producer moved, the client
+  p99 was still 34–257 ms against a server p99 of 4 ms. The Feast read ran on the API's
+  event loop, so a request queued behind another's read, and the server's timer starts
+  after that wait. The read now runs in its own small thread pool with a 0.5 s timeout:
+  client p99 8–10 ms at every rate.
 * **The drift alert fired before the drift, twice.** A 3,000-transaction window is seven
   hours of traffic, and hour-of-day PSI against the whole-day reference was 5.1. Excluding
   hour of day moved the false alarm to time since the last purchase (PSI 0.71), which has a
@@ -149,9 +191,11 @@ What went wrong while building this, and what changed because of it.
   findings; the 0.94 is not.
 * **One host.** Every container shares one VM, so the latency figures contain no network
   hops, and the load generator competes with the system for CPU.
-* **Client-side latency tails are not fully explained.** Inside the API, p99 stays under
-  5 ms; the client sees stalls of up to 0.7 s that the server's own timer does not. The
-  Kafka producer was one cause; at least one more remains between the two timers.
+* **Two live runs on a busy host.** The latency figures come from two runs with a load
+  average of 6–7 on the VM. One was clean; in the other, the 50/s step had a client p99 of
+  468 ms, and the server's own p99 rose to 39 ms with it, so the stall was CPU on the host,
+  not the path between the timers. A tail figure for a production SLO needs more runs on
+  a quiet, dedicated host.
 * **End-to-end parity is measured at replay speed.** Seven minutes per day puts a
   card-testing burst's attempts closer together than the stream's lag; at real speed far
   fewer rows would disagree, and that has not been measured.
@@ -193,7 +237,7 @@ Most of the ways a model like this fails happen before it is served: a training 
 | [`src/rtml/metrics.py`](src/rtml/metrics.py) | `case_cost` and `best_threshold`: the threshold chosen on a stated cost | `REVIEW_COST`, which lives in [`src/rtml/config.py`](src/rtml/config.py) (line 22) and is set by the `RTML_REVIEW_COST` environment variable (default 5.0), and the cost of a miss |
 | [`src/rtml/gate.py`](src/rtml/gate.py) | Paired comparison with evalproof, a latency benchmark on the serving path, and the promote rule | The cost per decision, the latency budget, the label delay |
 | [`src/rtml/monitor/drift.py`](src/rtml/monitor/drift.py) | PSI against a fixed reference re-weighted to the window's hours, KS, flag-rate z | `TRENDING` and `SEASONAL`: the features that move with the calendar in your data |
-| [`ops/prometheus/alerts.yml`](ops/prometheus/alerts.yml) | `FeatureDrift`, `FlagRateShift`, `ScoringLatencyHigh` and `StreamLagHigh` rules with the reason for each threshold in a comment | Metric names and thresholds |
+| [`ops/prometheus/alerts.yml`](ops/prometheus/alerts.yml) | `FeatureDrift`, `FlagRateShift`, `ScoringLatencyHigh` and `StreamLagHigh` rules, and the ones that watch the pipeline itself (`TargetDown`, `DriftMonitorStale`, `PredictionLogDropping`, `StreamBadRecords`), with the reason for each threshold in a comment | Metric names and thresholds |
 | [`docs/adr/0002-two-implementations-of-each-feature.md`](docs/adr/0002-two-implementations-of-each-feature.md), [`0004`](docs/adr/0004-label-maturity.md), [`0005`](docs/adr/0005-promotion-gate.md), [`0007`](docs/adr/0007-drift-monitoring.md) | The decision records behind the files above, with context and consequences | Replace the context with yours; keep the structure |
 
 ### Decisions to carry over

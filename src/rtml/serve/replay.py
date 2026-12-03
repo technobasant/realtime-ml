@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import queue
 import threading
 import time
@@ -23,11 +24,13 @@ from typing import Any, cast
 import httpx
 import numpy as np
 import pandas as pd
-from confluent_kafka import Producer
+from confluent_kafka import KafkaException, Producer
 
 from rtml.config import KAFKA_BOOTSTRAP, TXN_TOPIC
 from rtml.dataset import RAW_COLS
 from rtml.store import get_store
+
+log = logging.getLogger("rtml.replay")
 
 
 class Publisher:
@@ -42,14 +45,38 @@ class Publisher:
     def __init__(self) -> None:
         self.q: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self.producer = Producer({"bootstrap.servers": KAFKA_BOOTSTRAP, "linger.ms": 5})
+        self.failed = 0  # messages Kafka reported as undeliverable, or that could not be queued
+        self.unflushed = 0  # messages still queued when the final flush gave up: lost, with no callback
         self.thread = threading.Thread(target=self._run, daemon=True, name="publisher")
         self.thread.start()
 
+    def _delivered(self, err: Any, msg: Any) -> None:
+        # Called from this thread's own poll() and flush(): no other thread touches the counters.
+        if err is not None:
+            self.failed += 1
+            if self.failed == 1:
+                log.error("delivery to Kafka failed: %s", err)
+
     def _run(self) -> None:
-        while (rec := self.q.get()) is not None:
-            self.producer.produce(TXN_TOPIC, key=rec["customer_id"], value=json.dumps(rec))
+        while True:
+            try:
+                rec = self.q.get(timeout=0.2)
+            except queue.Empty:
+                self.producer.poll(0)  # idle: still serve the delivery callbacks
+                continue
+            if rec is None:
+                break
+            try:
+                self.producer.produce(
+                    TXN_TOPIC, key=rec["customer_id"], value=json.dumps(rec), on_delivery=self._delivered
+                )
+            except (BufferError, KafkaException) as e:  # the local queue is full, or the topic is gone
+                self.failed += 1
+                log.error("could not queue %s for Kafka: %s", rec["txn_id"], e)
             self.producer.poll(0)
-        self.producer.flush(30)
+        self.unflushed = self.producer.flush(30)  # messages still queued after 30 s are lost
+        if self.unflushed:
+            log.error("%d messages were not delivered to Kafka within 30 s", self.unflushed)
 
     def put(self, rec: dict[str, Any]) -> None:
         self.q.put(rec)
@@ -139,7 +166,8 @@ async def replay(
     """Replay ``tx`` from ``start``; returns per-level results and the next offset."""
     rows = cast(list[dict[str, Any]], tx[tx.ts >= start].sort_values("ts").to_dict(orient="records"))
     publisher = Publisher()
-    out = []
+    out: list[dict[str, Any]] = []
+    failed_so_far = 0
     current_day = pd.Timestamp(rows[offset]["ts"]).normalize()
     async with httpx.AsyncClient(timeout=10.0, limits=httpx.Limits(max_connections=64)) as client:
         for lv in levels:
@@ -162,7 +190,14 @@ async def replay(
             out.append(_merge(level_parts) if len(level_parts) > 1 else level_parts[0])
             offset += lv.n
             await asyncio.sleep(2.0)
+            out[-1]["publish_failed"] = publisher.failed - failed_so_far  # this level's, as far as Kafka has said
+            out[-1]["publish_unflushed"] = 0
+            failed_so_far = publisher.failed
     publisher.close()
+    if out:
+        # The final flush may still report failures and leave messages queued: they belong to the last level.
+        out[-1]["publish_failed"] += publisher.failed - failed_so_far
+        out[-1]["publish_unflushed"] = publisher.unflushed
     return out, offset
 
 

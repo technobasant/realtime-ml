@@ -1,3 +1,6 @@
+# There is no Alertmanager in this stack: nothing is paged or mailed. A firing alert shows
+# on Prometheus's own /alerts page (http://localhost:9095/alerts) and in the ALERTS metric,
+# and that is all `severity` is for. Wire an Alertmanager to route them anywhere else.
 groups:
   - name: realtime-ml
     rules:
@@ -30,3 +33,39 @@ groups:
         labels: { severity: warn }
         annotations:
           summary: "Events take more than a second to reach the online store"
+      # A scrape target that stops answering: the API, the stream processor or the monitor is
+      # down or restarting. Every other rule here goes quiet when its source disappears.
+      - alert: TargetDown
+        expr: up{job=~"api|processor|monitor"} == 0
+        for: 30s
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.job }} is not answering scrapes"
+      # The monitor is alive but no pass has finished: it is wedged, or Postgres or MLflow is
+      # unreachable. Passes run every 10 s, so 60 s is six missed ones. The drift rules above
+      # keep their last values meanwhile, so without this a stale PSI looks like a calm one.
+      # Wall-clock gauge: compared with time(), not with a scrape time. It is 0 until the first
+      # pass ends, so a monitor that never completes one fires too.
+      - alert: DriftMonitorStale
+        expr: time() - rtml_monitor_last_success_timestamp > 60
+        for: 30s
+        labels: { severity: page }
+        annotations:
+          summary: "The drift monitor has not completed a pass in over a minute"
+      # Any increase, not a rate: one lost row is a hole in the data the monitor, the parity
+      # check and the promotion gate all read. Counts queue overflows and batches that failed
+      # every retry.
+      - alert: PredictionLogDropping
+        expr: increase(rtml_predlog_dropped_total[2m]) > 0
+        for: 0m
+        labels: { severity: page }
+        annotations:
+          summary: "The API is losing prediction-log rows (queue full or Postgres writes failing)"
+      # The processor skips a message it cannot parse and carries on, so a producer bug shows
+      # up as missing features rather than as an error.
+      - alert: StreamBadRecords
+        expr: increase(rtml_stream_bad_records_total[5m]) > 0
+        for: 0m
+        labels: { severity: warn }
+        annotations:
+          summary: "The stream processor is skipping messages it cannot parse"

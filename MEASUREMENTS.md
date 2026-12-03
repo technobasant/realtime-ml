@@ -281,21 +281,28 @@ the event loops on both sides, and the network between two containers on the sam
 
 | Load | Requests | Errors | Server p50 / p95 / p99 | Client p50 / p95 / p99 | Client max |
 |---|---|---|---|---|---|
-| warm-up, 25/s | 500 | 0 | 0.76 / 2.13 / 22.40 ms | 2.21 / 13.83 / 132.52 ms | 582 ms |
-| 25/s | 2,000 | 0 | **0.73 / 1.90 / 3.94 ms** | 2.04 / 6.81 / 56.61 ms | 286 ms |
-| 50/s | 3,000 | 0 | **0.63 / 1.64 / 4.33 ms** | 1.77 / 5.70 / 33.88 ms | 178 ms |
-| 100/s | 4,000 | 0 | **0.54 / 1.69 / 3.53 ms** | 1.61 / 19.84 / 256.91 ms | 693 ms |
+| warm-up, 25/s | 500 | 0 | 0.89 / 2.38 / 5.09 ms | 2.27 / 6.10 / 9.91 ms | 207 ms |
+| 25/s | 2,000 | 0 | **0.80 / 1.46 / 3.42 ms** | **2.02 / 3.70 / 8.21 ms** | 27 ms |
+| 50/s | 3,000 | 0 | **0.67 / 1.36 / 3.42 ms** | **1.64 / 3.52 / 8.23 ms** | 65 ms |
+| 100/s | 4,000 | 0 | **0.55 / 1.27 / 3.38 ms** | **1.35 / 3.28 / 9.51 ms** | 29 ms |
 
 From the prediction log, for the same 9,500 requests: the Feast online read (three
-feature views, fifteen features) took 0.49 ms at the median and 3.43 ms at p99; v1's
-request features plus prediction 0.14 / 0.83 ms; v2's, in shadow, 0.10 / 1.23 ms.
+feature views, fifteen features) took 0.54 ms at the median and 2.97 ms at p99; v1's
+request features plus prediction 0.12 / 0.57 ms; v2's, in shadow, 0.15 / 0.56 ms.
 
 * Scoring is sub-millisecond at the median and under 5 ms at p99 at every rate. The median
-  falls as load rises (0.73 → 0.54 ms): busier is warmer.
-* **The client-side tail is not explained.** At 100/s the client p99 is 257 ms while the
-  server's is 3.5 ms. Moving the Kafka producer off the replay's event loop removed the
-  largest cause (it had put the client p99 at 826 ms against 57 ms without it); what is
-  left sits between the two timers. See Limits in the README.
+  falls as load rises (0.80 → 0.55 ms): busier is warmer.
+* **The client-side tail had two causes, both now fixed.** Publishing to Kafka from the
+  replay's event loop put the client p99 at 826 ms (57 ms without it); the producer has its
+  own thread. The previous release still measured a client p99 of 34–257 ms against a
+  server p99 of 3.5–4.3 ms: the Feast read ran on the API's event loop, so requests queued
+  behind each other's reads before the server's timer started. The read now runs in a small
+  dedicated thread pool, and the client p99 is 8–10 ms at every rate.
+* These are from one run of two, both on a VM with a load average of 6–7. In the other run
+  the 25/s and 100/s steps matched (client p99 7.0 and 9.1 ms), but at 50/s the client p99
+  was 468 ms and the server's own p99 rose to 39 ms with it: CPU contention on the host,
+  seen by both timers. Parity, the gate and the drift alert gave the same results in both
+  runs (drift fired after 31.5 s and 33.5 s).
 * The first live runs were far worse (85 ms server p99 at 25/s); the failure log in the
   README says why and what changed.
 
@@ -306,16 +313,20 @@ point-in-time join for the same transactions:
 
 | | Rows | Served features identical to the PIT join |
 |---|---|---|
-| All | 9,500 | **99.905%** (9 rows differ) |
-| Legitimate | 9,380 | 99.957% (4) |
-| Fraud | 120 | **95.833%** (5) |
-| — card testing | 89 | 94.382% (5) |
-| — account takeover, lone anomaly | 31 | 100% |
+| All | 9,500 | **99.884%** (11 rows differ) |
+| Legitimate | 9,380 | 99.925% (7) |
+| Fraud | 120 | **96.667%** (4) |
+| — card testing | 89 | 96.629% (3) |
+| — account takeover | 22 | 95.455% (1) |
+| — lone anomaly | 9 | 100% |
 
-Every disagreement is stream lag. A day replayed in seven minutes compresses time about
-200-fold; a card-testing burst's attempts, minutes apart in event time, arrive a few
-hundred milliseconds apart — sometimes before the previous attempt's event has reached the
-online store, so the next score sees one attempt fewer. The rows that disagree are the
+The disagreements are stream lag, with a second path to the same symptom that these figures
+do not separate from it: the replay publishes a transaction after it has been scored, so
+events can reach the topic out of event-time order, and a late event's row is skipped by the
+online store when a newer one is already there (ADR 3). A day replayed in seven minutes
+compresses time about 200-fold; a card-testing burst's attempts, minutes apart in event time,
+arrive a few hundred milliseconds apart — sometimes before the previous attempt's event has
+reached the online store, so the next score sees one attempt fewer. The rows that disagree are the
 ones the device features exist for. At real speed the gap would be far smaller; it is
 measured here at replay speed and not at real speed.
 
@@ -323,11 +334,11 @@ measured here at replay speed and not at real speed.
 
 | Comparison | Paired transactions | Frauds with chargebacks (30 days on) | Cost per transaction, champion → challenger | Saving (95% CI) | p | Decision |
 |---|---|---|---|---|---|---|
-| v2 against v1 | 9,500 | 110 | $0.277 → $0.140 | **$0.137** (0.075 to 0.210) | < 0.001; McNemar 1e-14 (101 / 19) | **promote**; the API served v2 6.1 s later |
+| v2 against v1 | 9,500 | 110 | $0.277 → $0.140 | **$0.137** (0.075 to 0.210) | < 0.001; McNemar 1e-14 (101 / 19) | **promote**; the API served v2 4 s later |
 | v2 retrained with another seed, against v2 | 5,288 | 31 | $0.160 → $0.166 | −$0.006 (−0.013 to −0.001) | 0.036 | **refuse**: significantly higher |
 
 The latency check benchmarks the challenger on the serving path in the gate's own process:
-p99 0.04 ms for v2. The reseeded twin came out significantly worse at p = 0.036 — the kind
+p99 0.03 ms for v2. The reseeded twin came out significantly worse at p = 0.036 — the kind
 of result a 5% test produces about one time in twenty. It would have been refused as "not
 significantly lower" either way.
 
@@ -335,13 +346,16 @@ significantly lower" either way.
 
 Replaying on past midnight into day 78 (prices up 50%), the `FeatureDrift` rule —
 hour-matched PSI over 0.2 on a behavioural feature for 15 s, over the champion's last
-3,000 transactions — **fired 49 s after the first drifted transaction**, about 4,900
-drifted transactions in. It did not fire on day 77. Most of the 49 s is waiting for the
+3,000 transactions — **fired 33.5 s after the first drifted transaction**, about 3,400
+drifted transactions in. It did not fire on day 77. Most of the 33.5 s is waiting for the
 window to fill: the monitor runs every 10 s, Prometheus evaluates every 5 s and holds the
 rule for 15 s.
 The demo keeps watching after the replay until the prediction log holds every row and the rest
-of that chain has had time to finish, and records the log's lag, the deadline it used and the
-peak PSI in `results/live.json`.
+of that chain has had time to finish, and records the log's lag, the deadline it used, the peak
+PSI, the slowest monitor pass it saw (the allowance for a pass is twice that, if more than the
+default) and how many monitor passes failed, in `results/live.json`. It refuses to start on a
+stack that has already run a demo, because the gate and the monitor would read the earlier
+run's traffic as well.
 
 Earlier runs fired early: before the hour matching, the alert went off on day 77 traffic,
 first on hour of day (PSI 5.1) and then on time since the last purchase (PSI 0.71).

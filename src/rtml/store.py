@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 from feast import Entity, FeatureStore, FeatureView, Field, FileSource, PushSource, RepoConfig
 from feast.infra.offline_stores.duckdb import DuckDBOfflineStoreConfig
@@ -17,6 +18,8 @@ from feast.infra.online_stores.redis import RedisOnlineStoreConfig
 from feast.infra.online_stores.sqlite import SqliteOnlineStoreConfig
 from feast.types import Float64, Int64, String
 from feast.value_type import ValueType
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from rtml.config import DATA
 
@@ -125,12 +128,43 @@ FEATURE_REFS = (
 )
 
 
-def get_store(data: Path | None = None, redis: str | None = None, apply: bool = True) -> FeatureStore:
-    """A store over ``data``; online in Redis when ``redis`` (or ``REDIS_URL``) is set, else SQLite."""
+def redis_connection(redis: str, timeout_s: float | None) -> str:
+    """Feast's Redis connection string with socket timeouts added.
+
+    Feast splits the string on commas and hands every ``key=value`` item to ``redis.Redis(**kwargs)``
+    (it parses numbers), so the timeouts travel in the string. Without them a stalled Redis blocks the
+    caller forever. A timeout already in the string is left alone.
+    """
+    if timeout_s is None:
+        return redis
+    extra = [f"{k}={timeout_s}" for k in ("socket_timeout", "socket_connect_timeout") if f"{k}=" not in redis]
+    return ",".join([redis, *extra])
+
+
+def fail_fast(store: FeatureStore) -> None:
+    """Turn off redis-py's default retries (three, with exponential backoff) on the store's client.
+
+    With them a read against a hung Redis took 2.7 s to fail at a 0.2 s socket timeout (four attempts
+    and the sleeps between them). A scoring request should fail in one timeout and let its caller retry.
+    Feast builds the client lazily and keeps it on the online store, so this configures that one.
+    """
+    online: Any = store._get_provider().online_store  # RedisOnlineStore; _get_client is Feast-internal
+    online._get_client(store.config.online_store).set_retry(Retry(NoBackoff(), 0))
+
+
+def get_store(
+    data: Path | None = None, redis: str | None = None, apply: bool = True, redis_timeout_s: float | None = None
+) -> FeatureStore:
+    """A store over ``data``; online in Redis when ``redis`` (or ``REDIS_URL``) is set, else SQLite.
+
+    ``redis_timeout_s`` sets the Redis socket and connect timeouts and turns the client's retries off,
+    so a read fails after one timeout (no timeout and the defaults when None). The API sets it; the
+    batch jobs and the processor, which write in bulk, keep Redis's defaults.
+    """
     data = data or DATA
     redis = redis if redis is not None else os.environ.get("REDIS_URL")
     online = (
-        RedisOnlineStoreConfig(connection_string=redis)
+        RedisOnlineStoreConfig(connection_string=redis_connection(redis, redis_timeout_s))
         if redis
         else SqliteOnlineStoreConfig(path=str(data / "online.db"))
     )
@@ -145,6 +179,8 @@ def get_store(data: Path | None = None, redis: str | None = None, apply: bool = 
         repo_path=str(data),
     )
     store = FeatureStore(config=cfg)
+    if redis and redis_timeout_s is not None:
+        fail_fast(store)
     if apply:
         store.apply(definitions(data))  # type: ignore[arg-type]
     return store

@@ -11,7 +11,7 @@ slip that is invisible in unit tests of the stream code alone.
 from __future__ import annotations
 
 import os
-from collections import deque
+from bisect import bisect_left, bisect_right, insort_right
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,6 +22,8 @@ import pandas as pd
 from rtml.features.defs import DAY, HOUR
 
 US = 1_000_000
+LONGEST_WINDOW_US = 30 * DAY * US  # the 30-day customer-device count: no state older than this is read again
+SWEEP_EVERY = 10_000  # updates between sweeps of entities that have gone quiet
 
 
 def skew_bug_enabled() -> bool:
@@ -41,6 +43,8 @@ class Txn:
     @classmethod
     def from_record(cls, r: dict[str, Any]) -> Txn:
         ts = pd.Timestamp(r["ts"])
+        if pd.isna(ts):
+            raise ValueError("transaction has no event time")
         if ts.tzinfo is None:
             ts = ts.tz_localize("UTC")
         return cls(
@@ -54,20 +58,48 @@ class Txn:
         )
 
 
+def _us(t: Txn) -> int:
+    return t.us
+
+
 @dataclass
 class _Buffer:
+    """One entity's events, ordered by event time whatever order they arrived in."""
+
     horizon_us: int
-    events: deque[Txn] = field(default_factory=deque)
+    events: list[Txn] = field(default_factory=list)
 
     def add(self, t: Txn) -> None:
-        self.events.append(t)
-        cutoff = t.us - self.horizon_us
-        while self.events and self.events[0].us < cutoff:
-            self.events.popleft()
+        ev = self.events
+        if not ev or t.us >= ev[-1].us:
+            ev.append(t)  # in order, nearly always
+        else:
+            insort_right(ev, t, key=_us)  # a late event goes where its time puts it
+        # Trim relative to this event, never to the newest: a late event must not expire
+        # anything a query at the newest event's time could still read.
+        drop = bisect_left(ev, t.us - self.horizon_us, key=_us)
+        if drop:
+            del ev[:drop]
 
     def within(self, now_us: int, window_s: int) -> list[Txn]:
-        cutoff = now_us - window_s * US
-        return [e for e in self.events if e.us >= cutoff]
+        """Events in ``[now - window, now]``: the state *after* an event at ``now``, as ADR 0003 says.
+
+        The upper bound matters out of order: a late event's window must not count events
+        that happened after it.
+        """
+        lo = bisect_left(self.events, now_us - window_s * US, key=_us)
+        hi = bisect_right(self.events, now_us, key=_us)
+        return self.events[lo:hi]
+
+    def newest_us(self) -> int:
+        return self.events[-1].us if self.events else 0
+
+
+def _drop_quiet[K](entities: dict[K, _Buffer], cutoff_us: int) -> int:
+    quiet = [k for k, b in entities.items() if b.newest_us() < cutoff_us]
+    for k in quiet:
+        del entities[k]
+    return len(quiet)
 
 
 @dataclass
@@ -82,17 +114,37 @@ class FeatureRows:
 class OnlineFeatures:
     """Window state for every customer, device and customer-device pair seen so far."""
 
-    def __init__(self, skew_bug: bool | None = None) -> None:
+    def __init__(self, skew_bug: bool | None = None, sweep_every: int = SWEEP_EVERY) -> None:
         self.skew_bug = skew_bug_enabled() if skew_bug is None else skew_bug
         self._cust: dict[str, _Buffer] = {}
         self._dev: dict[str, _Buffer] = {}
         self._cd: dict[tuple[str, str], _Buffer] = {}
         self.events = 0
         self.last_us = 0
+        self.sweep_every = sweep_every
+        self.swept = 0  # entities removed so far, over all sweeps
+
+    def tracked(self) -> int:
+        """Entities held in memory: customers, devices and customer-device pairs."""
+        return len(self._cust) + len(self._dev) + len(self._cd)
+
+    def sweep(self) -> int:
+        """Drop entities whose newest event is older than the longest window before the newest event seen.
+
+        Without this the three dicts only grow. For an entity's next event, if it is not older
+        than the newest seen, nothing is lost: it would have trimmed all of the dropped events
+        itself, so its rows are the same.
+        """
+        cutoff = self.last_us - LONGEST_WINDOW_US
+        removed = _drop_quiet(self._cust, cutoff) + _drop_quiet(self._dev, cutoff) + _drop_quiet(self._cd, cutoff)
+        self.swept += removed
+        return removed
 
     def update(self, t: Txn) -> FeatureRows:
         self.events += 1
         self.last_us = max(self.last_us, t.us)
+        if self.sweep_every and self.events % self.sweep_every == 0:
+            self.sweep()
         ts = pd.Timestamp(t.us * 1000, tz="UTC")
 
         cb = self._cust.setdefault(t.customer_id, _Buffer(7 * DAY * US))
