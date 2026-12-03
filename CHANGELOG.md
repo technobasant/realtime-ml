@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-03
 
 Serving and operations hardening.
 
@@ -34,6 +34,8 @@ Serving and operations hardening.
   the app containers run as the host user (`RTML_UID:RTML_GID`, exported by the Makefile), so
   what they write to `data/` and `results/` belongs to whoever ran `make`. An `mlartifacts`
   volume created by an earlier version is root-owned: `make down` (which removes volumes) first.
+  `make up` creates `data/` and `results/` before any container starts; on Linux, Docker would
+  otherwise create the missing bind-mount source as root.
 - Alerts: `TargetDown`, `DriftMonitorStale`, `PredictionLogDropping` and `StreamBadRecords`.
   There is still no Alertmanager: alerts show on Prometheus's `/alerts` page only, as the README
   and the rule file now say.

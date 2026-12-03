@@ -1,7 +1,7 @@
 name: realtime-ml
 
 x-app: &app
-  image: realtime-ml-app:0.1.0
+  image: realtime-ml-app:0.2.0
   build: { context: ., dockerfile: docker/app.Dockerfile }
   # The host user, so the bind mounts below stay writable and owned by them (the Makefile sets both;
   # export them yourself when calling `docker compose` directly on Linux).

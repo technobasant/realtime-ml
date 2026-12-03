@@ -1,6 +1,6 @@
 [project]
 name = "realtime-ml"
-version = "0.1.0"
+version = "0.2.0"
 description = "Real-time fraud scoring with the leakage, skew and label-delay problems measured: Feast, LightGBM, MLflow, FastAPI shadow serving, drift monitoring and a gated promotion."
 readme = "README.md"
 license = { text = "Apache-2.0" }
