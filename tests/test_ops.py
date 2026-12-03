@@ -148,6 +148,15 @@ def test_the_app_containers_run_as_the_host_user() -> None:
     assert 'RTML_UID=$(id -u)" >> "$GITHUB_ENV"' in (ROOT / ".github/workflows/ci.yml").read_text()
 
 
+def test_make_up_creates_the_bind_mount_sources_before_any_container() -> None:
+    # data/ is gitignored; on a Linux host Docker would create it as root, and the
+    # containers, running as the host user, could not write to it (a fresh CI checkout).
+    make = (ROOT / "Makefile").read_text()
+    recipe = make.split("\nup:", 1)[1].split("\n\n", 1)[0]
+    assert "mkdir -p data results" in recipe
+    assert recipe.index("mkdir -p data results") < recipe.index("$(COMPOSE)")
+
+
 def test_the_monitor_has_a_healthcheck_on_its_metrics_port() -> None:
     hc = services()["monitor"]["healthcheck"]
     assert "9102" in " ".join(hc["test"])

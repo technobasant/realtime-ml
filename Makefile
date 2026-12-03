@@ -13,6 +13,9 @@ DATASET := --seed 7 --drift-day 78 --drift-inflation 1.5
 .PHONY: up train serve demo down test lint typecheck check experiments e2e
 
 up:  ## build, start the infrastructure, generate data, load the online store
+	@# data/ is not in git. If it is missing, Docker creates the bind-mount source as root
+	@# on Linux and the app containers, which run as you, cannot write to it.
+	mkdir -p data results
 	$(COMPOSE) --profile serve --profile jobs build
 	$(COMPOSE) up -d --wait kafka redis postgres mlflow prometheus
 	$(RUN) python -m rtml.serve.bootstrap $(DATASET)
